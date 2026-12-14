@@ -4,6 +4,7 @@ import {
 	Keymap,
 	MarkdownRenderer,
 	Menu,
+	Notice,
 	Platform,
 	TextFileView,
 	WorkspaceLeaf,
@@ -516,6 +517,14 @@ export class MindmapView extends TextFileView {
 		});
 		content.addEventListener('paste', (e) => {
 			if (this.editing?.id !== id) return;
+			const image = this.extractClipboardImage(e.clipboardData);
+			if (image) {
+				e.preventDefault();
+				void this.saveClipboardImage(image, image.name).then((embed) => {
+					if (embed && this.editing?.id === id) content.doc.execCommand('insertText', false, embed);
+				});
+				return;
+			}
 			const text = e.clipboardData?.getData('text/plain');
 			if (text == null) return;
 			e.preventDefault();
@@ -1286,10 +1295,69 @@ export class MindmapView extends TextFileView {
 		else await this.deleteNode(id);
 	}
 
+	private extractClipboardImage(data: DataTransfer | null): File | null {
+		for (const item of Array.from(data?.items ?? [])) {
+			if (item.kind === 'file' && item.type.startsWith('image/')) {
+				const file = item.getAsFile();
+				if (file) return file;
+			}
+		}
+		return null;
+	}
+
+	private async readClipboardImage(): Promise<Blob | null> {
+		try {
+			for (const item of await navigator.clipboard.read()) {
+				const type = item.types.find((t) => t.startsWith('image/'));
+				if (type) return await item.getType(type);
+			}
+		} catch {
+			// Clipboard read denied or unsupported: fall back to text paste.
+		}
+		return null;
+	}
+
+	/** Saves an image into the vault's attachment folder and returns a standard `![[...]]` embed. */
+	private async saveClipboardImage(blob: Blob, originalName?: string): Promise<string | null> {
+		try {
+			const fromName = originalName?.match(/\.([a-z0-9]+)$/i)?.[1]?.toLowerCase();
+			const fromMime = blob.type.split('/')[1]?.split('+')[0];
+			const ext = (fromName ?? fromMime ?? 'png').replace('jpeg', 'jpg');
+			const d = new Date();
+			const p = (n: number) => String(n).padStart(2, '0');
+			const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+			const sourcePath = this.file?.path ?? '';
+			const path = await this.app.fileManager.getAvailablePathForAttachment(`Pasted image ${stamp}.${ext}`, sourcePath);
+			const created = await this.app.vault.createBinary(path, await blob.arrayBuffer());
+			const link = this.app.fileManager.generateMarkdownLink(created, sourcePath);
+			return link.startsWith('!') ? link : `!${link}`;
+		} catch (err) {
+			console.error('[native-mindmap] Failed to paste image', err);
+			new Notice(`Could not paste image: ${err instanceof Error ? err.message : String(err)}`);
+			return null;
+		}
+	}
+
+	private async pasteImage(blob: Blob): Promise<boolean> {
+		const parent = this.selectedId ? this.nodes.get(this.selectedId) : undefined;
+		if (!parent) return false;
+		const embed = await this.saveClipboardImage(blob);
+		if (!embed) return true;
+		await this.mutate(() => {
+			const child = createNode(embed);
+			parent.collapsed = false;
+			parent.children.push(child);
+			this.selectedId = child.id;
+		});
+		return true;
+	}
+
 	private async paste() {
 		const id = this.selectedId;
 		const parent = id ? this.nodes.get(id) : undefined;
 		if (!parent) return;
+		const image = await this.readClipboardImage();
+		if (image && (await this.pasteImage(image))) return;
 		const text = await navigator.clipboard.readText();
 		const added = parseFragment(text);
 		if (!added.length) return;
