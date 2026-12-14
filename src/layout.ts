@@ -39,6 +39,8 @@ export function normalizeLayout(v: unknown, fallback: LayoutMode = 'mindmap'): L
 export interface TreeNode {
 	id: string;
 	children: TreeNode[];
+	/** Manual center position of a root; `layoutForest` honours it. */
+	pos?: { x: number; y: number };
 }
 
 export interface LayoutOptions {
@@ -194,5 +196,45 @@ export function layoutTree<T extends TreeNode>(
 	}
 	placeChildren(out, right, rx, rs.w, 0, 1, 0, branchOf);
 	placeChildren(out, left, rx, rs.w, 0, -1, 0, branchOf);
+	return out;
+}
+
+/**
+ * Lays out several independent trees side by side, each with `layoutTree`.
+ * A root with a manual `pos` is moved so its tree keeps its shape and its
+ * top-level topic sits at `pos`; the others are packed left to right.
+ */
+export function layoutForest<T extends TreeNode>(
+	roots: T[],
+	size: (id: string) => Size,
+	opt: LayoutOptions,
+	treeGap = 140,
+): Map<string, Placed> {
+	const out = new Map<string, Placed>();
+	let cursorX = 0;
+	let packed = 0;
+
+	for (const root of roots) {
+		const single = layoutTree(root, size, opt);
+		let minX = Infinity;
+		let maxX = -Infinity;
+		for (const p of single.values()) {
+			minX = Math.min(minX, p.x);
+			maxX = Math.max(maxX, p.x + p.w);
+		}
+		if (minX === Infinity) continue;
+		let dx = 0;
+		let dy = 0;
+		if (root.pos) {
+			const rootBox = single.get(root.id)!;
+			dx = root.pos.x - (rootBox.x + rootBox.w / 2);
+			dy = root.pos.y - rootBox.y;
+		} else if (packed > 0) {
+			dx = cursorX - minX;
+		}
+		for (const [id, p] of single) out.set(id, { ...p, x: p.x + dx, y: p.y + dy });
+		cursorX = Math.max(cursorX, maxX + dx + treeGap);
+		if (!root.pos) packed++;
+	}
 	return out;
 }

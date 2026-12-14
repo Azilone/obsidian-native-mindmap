@@ -26,6 +26,7 @@ const SECTIONS: [string, [string, string][]][] = [
 			['Home', 'Select central topic'],
 			[`${MOD} .`, 'Fold / unfold'],
 			['Drag', 'Move topic (drop on, above or below)'],
+			['Drag central topic or floating card', 'Move it freely'],
 			['Drag empty space', 'Select several topics'],
 			['Shift click', 'Add to selection'],
 			[`${MOD} A`, 'Select all'],
