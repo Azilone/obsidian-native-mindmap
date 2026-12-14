@@ -98,11 +98,6 @@ interface DragState {
 	target: DropTarget | null;
 }
 
-interface LinkView {
-	hit: SVGPathElement;
-	path: SVGPathElement;
-}
-
 interface BendDrag {
 	linkId: string;
 	pointerId: number;
@@ -196,7 +191,8 @@ export class MindmapView extends TextFileView {
 	private parents = new Map<string, MindNode | null>();
 	private views = new Map<string, NodeView>();
 	private edges = new Map<string, SVGPathElement>();
-	private linkViews = new Map<string, LinkView>();
+	/** Marker ids are document-wide, and hidden tabs stay mounted, so each view needs its own. */
+	private markerId = `mm-arrow-${uid()}`;
 	private selectedLinkId: string | null = null;
 	private bendDrag: BendDrag | null = null;
 	private connecting: Connecting | null = null;
@@ -285,7 +281,6 @@ export class MindmapView extends TextFileView {
 		this.editing = null;
 		this.cancelConnecting();
 		this.selectedLinkId = null;
-		this.linkViews.clear();
 		this.linksEl.querySelectorAll('.mm-link-group').forEach((el) => el.remove());
 		this.linkLabelsEl.empty();
 		this.undoStack = [];
@@ -1523,7 +1518,7 @@ export class MindmapView extends TextFileView {
 		if (this.editing) this.commitEdit();
 		if (target.closest('.mm-toggle')) return;
 		if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
-		if (e.button === 0 && this.onLinkPointerDown(e, target)) return;
+		if (e.button === 0 && !this.space && this.onLinkPointerDown(e, target)) return;
 		// Links stay clickable: only capture the pointer once a drag really starts.
 		const onLink = !!target.closest('a');
 
@@ -1845,8 +1840,9 @@ export class MindmapView extends TextFileView {
 		const target = e.target as HTMLElement;
 		if (this.editing && target.closest('.is-editing')) return;
 		e.preventDefault();
+		this.cancelConnecting();
 		const menu = new Menu();
-		const linkId = (target.closest('.mm-link-hit, .mm-link-label') as HTMLElement | null)?.dataset.linkId;
+		const linkId = (target.closest('.mm-link-hit, .mm-link-label, .mm-link-handle') as HTMLElement | null)?.dataset.linkId;
 		if (linkId) {
 			this.selectLink(linkId);
 			menu.addItem((i) => i.setTitle('Edit label').setIcon('tag').onClick(() => this.editLinkLabel(linkId)));
@@ -1906,8 +1902,8 @@ export class MindmapView extends TextFileView {
 	private buildLinkMarkers() {
 		const defs = this.linksEl.createSvg('defs');
 		for (const [id, cls] of [
-			['mm-link-arrow', 'mm-link-arrow-fill'],
-			['mm-link-arrow-selected', 'mm-link-arrow-fill-selected'],
+			[this.markerId, 'mm-link-arrow-fill'],
+			[`${this.markerId}-selected`, 'mm-link-arrow-fill-selected'],
 		]) {
 			const marker = defs.createSvg('marker', { attr: { id, viewBox: '0 0 10 10', refX: '8.5', refY: '5', markerWidth: '7', markerHeight: '7', orient: 'auto' } });
 			marker.createSvg('path', { cls: [cls], attr: { d: 'M 1 1.5 L 9 5 L 1 8.5 z' } });
@@ -1941,7 +1937,7 @@ export class MindmapView extends TextFileView {
 		const p = this.layout.get(fromId);
 		if (!p) return;
 		this.cancelConnecting();
-		const preview = this.linksEl.createSvg('path', { cls: ['mm-link-preview'], attr: { 'marker-end': 'url(#mm-link-arrow-selected)' } });
+		const preview = this.linksEl.createSvg('path', { cls: ['mm-link-preview'], attr: { 'marker-end': `url(#${this.markerId}-selected)` } });
 		this.connecting = { fromId, preview, cursor: { x: p.x + p.w / 2, y: p.y } };
 		this.viewportEl.addClass('is-connecting');
 		this.updateConnectingPreview();
@@ -2094,7 +2090,6 @@ export class MindmapView extends TextFileView {
 	private renderLinks() {
 		this.linksEl.querySelectorAll('.mm-link-group').forEach((el) => el.remove());
 		this.linkLabelsEl.empty();
-		this.linkViews.clear();
 		if (!this.doc) return;
 		if (this.selectedLinkId && !this.doc.links.some((l) => l.id === this.selectedLinkId)) this.selectedLinkId = null;
 		for (const link of this.doc.links) {
@@ -2104,7 +2099,7 @@ export class MindmapView extends TextFileView {
 			const group = this.linksEl.createSvg('g', { cls: selected ? ['mm-link-group', 'is-selected'] : 'mm-link-group' });
 			const hit = group.createSvg('path', { cls: ['mm-link-hit'], attr: { d: geom.d } });
 			hit.dataset.linkId = link.id;
-			const path = group.createSvg('path', { cls: ['mm-link-path'], attr: { d: geom.d, 'marker-end': `url(#mm-link-arrow${selected ? '-selected' : ''})` } });
+			group.createSvg('path', { cls: ['mm-link-path'], attr: { d: geom.d, 'marker-end': `url(#${this.markerId}${selected ? '-selected' : ''})` } });
 			if (selected) {
 				const handle = group.createSvg('circle', { cls: ['mm-link-handle'], attr: { cx: String(r1(geom.middle.x)), cy: String(r1(geom.middle.y)), r: '6' } });
 				handle.dataset.linkId = link.id;
@@ -2115,9 +2110,15 @@ export class MindmapView extends TextFileView {
 				// Selected links lift the label so it does not sit under the bend handle.
 				label.style.transform = `translate(${r1(geom.middle.x)}px, ${r1(geom.middle.y - (selected ? 18 : 0))}px) translate(-50%, -50%)`;
 			}
-			this.linkViews.set(link.id, { hit, path });
 		}
-		if (this.connecting) this.linksEl.appendChild(this.connecting.preview);
+		if (this.connecting) {
+			// The source may have been deleted, folded or undone away since connecting started.
+			if (!this.layout.has(this.connecting.fromId)) this.cancelConnecting();
+			else {
+				this.linksEl.appendChild(this.connecting.preview);
+				this.updateConnectingPreview();
+			}
+		}
 	}
 
 	// Public helpers for commands.

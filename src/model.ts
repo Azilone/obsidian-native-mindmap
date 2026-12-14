@@ -91,8 +91,9 @@ function extractId(raw: string): { text: string; stableId?: string } {
 	return m ? { text: raw.slice(0, m.index).trim(), stableId: m[1] } : { text: raw.trim() };
 }
 
-const escapeLabel = (label: string) => label.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-const unescapeLabel = (raw: string) => raw.replace(/\\(["\\])/g, '$1');
+/** `-->` would end the surrounding HTML comment early, so it is written as `--\>`. */
+const escapeLabel = (label: string) => label.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/-->/g, '--\\>');
+const unescapeLabel = (raw: string) => raw.replace(/\\(["\\>])/g, '$1');
 
 function parseLinks(body: string, links: MindLink[]): string {
 	return body.replace(LINKS_BLOCK_RE, (_, content: string) => {
@@ -265,6 +266,8 @@ export function countDescendants(node: MindNode): number {
 
 /** Keep link ids stable across re-parses so a selected link stays selected. */
 export function reuseLinkIds(prev: MindLink[], next: MindLink[]): void {
-	const byEnds = new Map(prev.map((l) => [`${l.from}->${l.to}`, l.id]));
-	for (const l of next) l.id = byEnds.get(`${l.from}->${l.to}`) ?? l.id;
+	// Several links may share both ends; each previous id can be handed on only once.
+	const byEnds = new Map<string, string[]>();
+	for (const l of prev) byEnds.set(`${l.from}->${l.to}`, [...(byEnds.get(`${l.from}->${l.to}`) ?? []), l.id]);
+	for (const l of next) l.id = byEnds.get(`${l.from}->${l.to}`)?.shift() ?? l.id;
 }
