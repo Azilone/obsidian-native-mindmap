@@ -77,6 +77,10 @@
 	stroke-width: 2px;
 }
 
+.mm-edge[data-depth='3'] {
+	stroke-width: 2px;
+}
+
 .mm-edge.is-drag-source {
 	opacity: 0.25;
 }
@@ -148,8 +152,8 @@
 
 /* Sub topics: text on a colored underline */
 .mm-node.mm-dn {
-	padding: 2px 4px 3px;
-	border-bottom: 2px solid var(--mm-branch);
+	padding: 2px 4px 5px;
+	border-bottom: none;
 	border-radius: 5px 5px 0 0;
 	font-size: 0.94em;
 }
