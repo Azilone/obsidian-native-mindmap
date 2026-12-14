@@ -211,8 +211,7 @@ export function layoutForest<T extends TreeNode>(
 	treeGap = 140,
 ): Map<string, Placed> {
 	const out = new Map<string, Placed>();
-	let cursorX = 0;
-	let packed = 0;
+	let cursorX = -Infinity;
 
 	for (const root of roots) {
 		const single = layoutTree(root, size, opt);
@@ -229,12 +228,12 @@ export function layoutForest<T extends TreeNode>(
 			const rootBox = single.get(root.id)!;
 			dx = root.pos.x - (rootBox.x + rootBox.w / 2);
 			dy = root.pos.y - rootBox.y;
-		} else if (packed > 0) {
+		} else if (out.size > 0) {
+			// Pack after everything placed so far, even when the first tree was dragged away.
 			dx = cursorX - minX;
 		}
 		for (const [id, p] of single) out.set(id, { ...p, x: p.x + dx, y: p.y + dy });
 		cursorX = Math.max(cursorX, maxX + dx + treeGap);
-		if (!root.pos) packed++;
 	}
 	return out;
 }

@@ -191,6 +191,7 @@ export class MindmapView extends TextFileView {
 	private relayoutFrame = 0;
 
 	private drag: DragState | null = null;
+	private dragFrame = 0;
 	private pan: PanState | null = null;
 	private pinch: PinchState | null = null;
 	private pointers = new Map<number, Point>();
@@ -679,11 +680,10 @@ export class MindmapView extends TextFileView {
 			const p = layout.get(id)!;
 			nv.el.toggleClass('side-left', p.side === -1);
 			if (anim && created.has(id)) {
-				const o = originOf(id);
-				if (o) {
-					nv.el.style.transform = this.nodeTransform(o.x + o.w / 2 - p.w / 2, o.y, p.h, 0.4);
-					nv.el.addClass('mm-from');
-				}
+				// A new central topic has no parent to grow from, so it appears in place.
+				const o = originOf(id) ?? p;
+				nv.el.style.transform = this.nodeTransform(o.x + o.w / 2 - p.w / 2, o.y, p.h, 0.4);
+				nv.el.addClass('mm-from');
 			}
 			if (v.depth === 0) continue;
 			let path = this.edges.get(id);
@@ -699,6 +699,16 @@ export class MindmapView extends TextFileView {
 			}
 			path.dataset.depth = String(Math.min(v.depth, 3));
 			path.style.setProperty('--mm-branch', this.branchColor(v));
+		}
+
+		if (anim) {
+			for (const f of this.doc!.floating) {
+				if (!created.has(f.id)) continue;
+				const p = layout.get(f.id)!;
+				const el = this.views.get(f.id)!.el;
+				el.style.transform = this.nodeTransform(p.x, p.y, p.h, 0.4);
+				el.addClass('mm-from');
+			}
 		}
 
 		// 2. Commit start state, then move everything to its target.
@@ -1015,9 +1025,10 @@ export class MindmapView extends TextFileView {
 		} else {
 			if (p.depth === 0) return;
 			const up = dir === 'up';
+			const tree = this.rootOfNode(id);
 			let best = Infinity;
 			for (const [cid, c] of this.layout) {
-				if (cid === id || c.side !== p.side || c.depth === 0) continue;
+				if (cid === id || c.side !== p.side || c.depth === 0 || this.rootOfNode(cid) !== tree) continue;
 				const dy = up ? p.y - c.y : c.y - p.y;
 				if (dy <= 1) continue;
 				// Same depth wins; otherwise fall back to the closest node in that direction.
@@ -1038,7 +1049,7 @@ export class MindmapView extends TextFileView {
 		let best = Infinity;
 		let target: string | undefined;
 		for (const [cid, c] of this.layout) {
-			if (cid === id) continue;
+			if (cid === id || this.floatings.has(cid)) continue;
 			const dx = c.x + c.w / 2 - cx;
 			const dy = c.y - p.y;
 			const along = dx * ux + dy * uy;
@@ -1360,22 +1371,26 @@ export class MindmapView extends TextFileView {
 		});
 	}
 
-	/** Delete every selected branch and floating card at once (one undo step). */
+	/** Delete every selected branch, floating card and extra central topic at once (one undo step). */
 	async deleteSelection() {
+		const doc = this.doc;
+		if (!doc) return;
 		const branches = this.selectedBranches();
 		const cards = [...this.selection].map((id) => this.floatings.get(id)).filter((f): f is FloatingNode => !!f);
-		if (branches.length + cards.length === 0 && this.selectedId && this.isRootNode(this.nodes.get(this.selectedId))) {
-			return this.deleteNode(this.selectedId);
-		}
-		if (branches.length + cards.length <= 1) {
-			const only = branches[0] ?? cards[0];
-			return only && this.deleteNode(only.id);
+		let roots = doc.roots.filter((r) => this.selection.has(r.id));
+		// A note always keeps one central topic.
+		if (roots.length === doc.roots.length) roots = roots.slice(1);
+		if (branches.length + cards.length + roots.length === 0) return;
+		if (branches.length + cards.length + roots.length === 1) {
+			return this.deleteNode((branches[0] ?? cards[0] ?? roots[0]).id);
 		}
 		const parent = branches[0] ? this.parents.get(branches[0].id) : null;
+		const remaining = doc.roots.find((r) => !roots.includes(r));
 		await this.mutate(() => {
 			for (const n of branches) this.parents.get(n.id)?.children.remove(n);
-			for (const f of cards) this.doc!.floating.remove(f);
-			this.selectedId = parent && this.nodes.has(parent.id) ? parent.id : null;
+			for (const f of cards) doc.floating.remove(f);
+			for (const r of roots) doc.roots.remove(r);
+			this.selectedId = parent && this.nodes.has(parent.id) ? parent.id : (remaining?.id ?? null);
 		});
 	}
 
@@ -1681,7 +1696,7 @@ export class MindmapView extends TextFileView {
 	private startPinch() {
 		if (this.drag?.active) {
 			this.drag.target = null;
-			this.finishDrag(this.drag);
+			this.finishDrag(this.drag, true);
 		}
 		this.drag = null;
 		this.pan = null;
@@ -1792,7 +1807,7 @@ export class MindmapView extends TextFileView {
 		this.drag = null;
 		if (d.active) {
 			if (e.type === 'pointercancel') d.target = null;
-			this.finishDrag(d);
+			this.finishDrag(d, e.type === 'pointercancel');
 			return;
 		}
 		// Tap / click on a topic.
@@ -1858,12 +1873,28 @@ export class MindmapView extends TextFileView {
 			const y = Math.round(d.origPos!.y + (w1.y - w0.y));
 			const card = this.floatings.get(d.id);
 			if (card) {
+				// A floating card touches nothing else, so move just its element.
 				card.x = x;
 				card.y = y;
-			} else {
-				this.nodes.get(d.id)!.pos = { x, y };
+				const p = this.layout.get(card.id);
+				const nv = this.views.get(card.id);
+				if (p && nv) {
+					p.x = x - p.w / 2;
+					p.y = y;
+					nv.el.style.transform = this.nodeTransform(p.x, p.y, p.h, 1);
+				}
+				return;
 			}
-			void this.render(false);
+			const root = this.nodes.get(d.id);
+			if (!root) return;
+			root.pos = { x, y };
+			// Moving a tree re-lays out the forest; at most one pass per frame.
+			if (!this.dragFrame) {
+				this.dragFrame = window.requestAnimationFrame(() => {
+					this.dragFrame = 0;
+					void this.render(false);
+				});
+			}
 			return;
 		}
 		const w = this.toWorld(pt);
@@ -1907,10 +1938,16 @@ export class MindmapView extends TextFileView {
 		return best;
 	}
 
-	private finishDrag(d: DragState) {
+	private finishDrag(d: DragState, cancelled = false) {
 		if (d.kind !== 'node') {
 			this.viewportEl.removeClass('is-dragging');
-			if (d.snapshot) {
+			window.cancelAnimationFrame(this.dragFrame);
+			this.dragFrame = 0;
+			if (cancelled && d.snapshot && this.doc) {
+				// Interrupted drag: put everything back and leave the file untouched.
+				this.doc.roots = d.snapshot.roots.map(cloneTree);
+				this.doc.floating = cloneFloating(d.snapshot.floating);
+			} else if (d.snapshot) {
 				this.pushUndo(d.snapshot);
 				this.requestSave();
 			}

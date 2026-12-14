@@ -81,6 +81,7 @@ export function createFloatingNode(text: string, x: number, y: number, stableId 
 const FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
 const LIST_RE = /^([ \t]*)(?:[-*+]|\d+[.)])(?:[ \t]+(.*))?$/;
 const H1_RE = /^#[ \t]+(.+?)[ \t]*$/;
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const FLOATING_HEADING_RE = /^##[ \t]+Floating[ \t]*$/i;
 const META_COMMENT_RE = /\s*<!--\s*mm:([^>]+?)\s*-->\s*$/;
 
@@ -147,8 +148,17 @@ export function parseDoc(data: string, fallbackTitle: string): MindDoc {
 	let lastNode: MindNode | null = null;
 	let lastFloating: FloatingNode | null = null;
 
+	let fence: { ch: string; len: number } | null = null;
+	const seenFloatingIds = new Set<string>();
+
 	for (const line of body.split(/\r?\n/)) {
-		const h1 = H1_RE.exec(line);
+		// Inside a fenced code block `#` lines are code, not headings.
+		const fm = FENCE_RE.exec(line);
+		if (fm) {
+			if (!fence) fence = { ch: fm[1][0], len: fm[1].length };
+			else if (fm[1][0] === fence.ch && fm[1].length >= fence.len && !fm[2].trim()) fence = null;
+		}
+		const h1 = fence ? null : H1_RE.exec(line);
 		if (h1) {
 			const { text, pos } = extractMeta(h1[1]);
 			const root = createNode(text, pos);
@@ -159,7 +169,7 @@ export function parseDoc(data: string, fallbackTitle: string): MindDoc {
 			lastFloating = null;
 			continue;
 		}
-		if (FLOATING_HEADING_RE.test(line)) {
+		if (!fence && FLOATING_HEADING_RE.test(line)) {
 			inFloating = true;
 			lastNode = null;
 			lastFloating = null;
@@ -170,7 +180,10 @@ export function parseDoc(data: string, fallbackTitle: string): MindDoc {
 		if (m) {
 			if (inFloating) {
 				const { text, stableId, pos } = extractMeta((m[2] ?? '').trim());
-				lastFloating = createFloatingNode(text, pos?.x ?? 0, pos?.y ?? floating.length * 140, stableId);
+				// A copied line repeats its mm:id; give the copy its own so the cards stay distinct.
+				const id = stableId && !seenFloatingIds.has(stableId) ? stableId : undefined;
+				lastFloating = createFloatingNode(text, pos?.x ?? 0, pos?.y ?? floating.length * 140, id);
+				seenFloatingIds.add(lastFloating.stableId);
 				floating.push(lastFloating);
 				continue;
 			}
@@ -285,7 +298,9 @@ export function reuseDocIds(prev: MindDoc, next: MindDoc): void {
 	const byStable = new Map(prev.floating.map((f) => [f.stableId, f]));
 	for (const f of next.floating) {
 		const old = byStable.get(f.stableId);
-		if (old) f.id = old.id;
+		if (!old) continue;
+		f.id = old.id;
+		byStable.delete(f.stableId);
 	}
 }
 
