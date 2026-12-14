@@ -5,6 +5,7 @@ import {
 	MarkdownRenderer,
 	Menu,
 	Platform,
+	Scope,
 	TextFileView,
 	WorkspaceLeaf,
 	setIcon,
@@ -24,6 +25,7 @@ import {
 	serializeDoc,
 	toMarkdownList,
 } from './model';
+import { toggleMarkdownWrap } from './format';
 import { ShortcutsModal } from './shortcuts';
 
 export const VIEW_TYPE_MINDMAP = 'native-mindmap';
@@ -166,6 +168,7 @@ export class MindmapView extends TextFileView {
 	constructor(leaf: WorkspaceLeaf, plugin: MindmapPlugin) {
 		super(leaf);
 		this.plugin = plugin;
+		this.registerFormatShortcuts();
 		this.buildDom();
 	}
 
@@ -1080,6 +1083,149 @@ export class MindmapView extends TextFileView {
 			e.stopPropagation();
 			this.cancelEdit();
 		}
+	}
+
+	/**
+	 * Registered on the view's own scope so these keys win over Obsidian's
+	 * global hotkeys (Mod+B, Mod+I, Mod+K, ...) while a mindmap has focus.
+	 */
+	private registerFormatShortcuts() {
+		this.scope = new Scope(this.app.scope);
+		const inMindmap = (e: KeyboardEvent) => {
+			if (e.isComposing || !this.doc) return false;
+			const t = e.target as HTMLElement | null;
+			if (!t) return false;
+			if (this.editing) return this.viewportEl.contains(t);
+			if (t !== this.viewportEl && (t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) {
+				return false;
+			}
+			return this.containerEl.contains(t);
+		};
+		const wrap = (mods: ('Mod' | 'Shift')[], key: string, prefix: string, suffix = prefix) => {
+			this.scope!.register(mods, key, (e) => {
+				if (!inMindmap(e)) return;
+				if (this.editing) {
+					const nv = this.views.get(this.editing.id);
+					if (!nv) return;
+					this.applyEditorWrap(nv.content, prefix, suffix);
+					return false;
+				}
+				if (this.selectedId) {
+					void this.formatSelectedNodes(prefix, suffix);
+					return false;
+				}
+			});
+		};
+		wrap(['Mod'], 'b', '**');
+		wrap(['Mod'], 'i', '*');
+		wrap(['Mod', 'Shift'], 's', '~~');
+		wrap(['Mod'], 'e', '`');
+		wrap(['Mod', 'Shift'], 'h', '==');
+		this.scope.register(['Mod'], 'k', (e) => {
+			if (!inMindmap(e)) return;
+			if (this.editing) {
+				const nv = this.views.get(this.editing.id);
+				if (!nv) return;
+				this.applyEditorLink(nv.content);
+				return false;
+			}
+			if (this.selectedId) {
+				const id = this.selectedId;
+				void this.startEdit(id, 'select').then(() => {
+					const nv = this.views.get(id);
+					if (nv && this.editing?.id === id) this.applyEditorLink(nv.content);
+				});
+				return false;
+			}
+		});
+	}
+
+	private editorSelectionOffsets(el: HTMLElement): { start: number; end: number; text: string } {
+		const text = el.textContent ?? '';
+		const sel = el.win.getSelection();
+		if (!sel || sel.rangeCount === 0) return { start: text.length, end: text.length, text };
+		const range = sel.getRangeAt(0);
+		if (!el.contains(range.startContainer) || !el.contains(range.endContainer)) {
+			return { start: text.length, end: text.length, text };
+		}
+		const offsetOf = (container: Node, offset: number) => {
+			const r = el.doc.createRange();
+			r.selectNodeContents(el);
+			r.setEnd(container, offset);
+			return r.toString().length;
+		};
+		const a = offsetOf(range.startContainer, range.startOffset);
+		const b = offsetOf(range.endContainer, range.endOffset);
+		return { start: Math.min(a, b), end: Math.max(a, b), text };
+	}
+
+	private setEditorTextAndSelection(el: HTMLElement, next: string, selStart: number, selEnd: number) {
+		el.textContent = next;
+		const sel = el.win.getSelection();
+		if (!sel) return;
+		const range = el.doc.createRange();
+		const node = el.firstChild;
+		if (node && node.nodeType === Node.TEXT_NODE) {
+			const len = (node.textContent ?? '').length;
+			range.setStart(node, clamp(selStart, 0, len));
+			range.setEnd(node, clamp(selEnd, 0, len));
+		} else {
+			range.selectNodeContents(el);
+			range.collapse(false);
+		}
+		sel.removeAllRanges();
+		sel.addRange(range);
+		this.scheduleRelayout();
+	}
+
+	private applyEditorWrap(el: HTMLElement, prefix: string, suffix = prefix) {
+		const { start, end, text } = this.editorSelectionOffsets(el);
+		const selected = text.slice(start, end);
+		const before = text.slice(0, start);
+		const after = text.slice(end);
+		const markersAround = before.endsWith(prefix) && after.startsWith(suffix);
+		if (markersAround) {
+			const next = before.slice(0, -prefix.length) + selected + after.slice(suffix.length);
+			this.setEditorTextAndSelection(el, next, start - prefix.length, end - prefix.length);
+		} else if (start !== end) {
+			const toggled = toggleMarkdownWrap(selected, prefix, suffix);
+			this.setEditorTextAndSelection(el, before + toggled + after, start, start + toggled.length);
+		} else {
+			const caret = start + prefix.length;
+			this.setEditorTextAndSelection(el, before + prefix + suffix + after, caret, caret);
+		}
+	}
+
+	private applyEditorLink(el: HTMLElement) {
+		const { start, end, text } = this.editorSelectionOffsets(el);
+		const selected = text.slice(start, end);
+		const before = text.slice(0, start);
+		const after = text.slice(end);
+		if (/^https?:\/\/\S+$/i.test(selected.trim())) {
+			const caret = start + 1;
+			this.setEditorTextAndSelection(el, `${before}[](${selected.trim()})${after}`, caret, caret);
+			return;
+		}
+		const caret = start + 1 + selected.length + 2;
+		this.setEditorTextAndSelection(el, `${before}[${selected}]()${after}`, caret, caret);
+	}
+
+	private async formatSelectedNodes(prefix: string, suffix = prefix) {
+		const ids = this.selection.size ? Array.from(this.selection) : this.selectedId ? [this.selectedId] : [];
+		if (!ids.length) return;
+		await this.mutate(() => {
+			let changed = false;
+			for (const id of ids) {
+				const node = this.nodes.get(id);
+				if (!node?.text.trim()) continue;
+				const next = toggleMarkdownWrap(node.text, prefix, suffix);
+				if (next !== node.text) {
+					node.text = next;
+					changed = true;
+				}
+			}
+			return changed ? undefined : false;
+		});
 	}
 
 	editRootOnOpen() {
