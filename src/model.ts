@@ -16,16 +16,21 @@
  *
  *   ## Floating
  *
- *   - ![[diagram.png]] <!-- mm:id=f1 pos=620,-180 -->
+ *   - ![[diagram.png]] <!-- mm:id=f1 pos=620,-180 size=l -->
  *
  * Each H1 is a central topic and the nested bullet list under it is its tree.
  * An optional `<!-- mm:pos=x,y -->` on the heading stores a dragged position.
  * An optional `## Floating` section holds standalone cards, each with an
  * `<!-- mm:id=... pos=x,y -->` comment.
+ * Any heading or list item may carry `size=s` or `size=l` in its comment to
+ * shrink or enlarge the media it shows; medium is the default and is never written.
  * Anything else in the note is preserved and written back after the trees.
  */
 
 export const FRONTMATTER_KEY = 'mindmap-plugin';
+
+/** Size preset of the media a topic shows; medium is the default and is not saved. */
+export type CardSize = 's' | 'm' | 'l';
 
 export interface MindNode {
 	id: string;
@@ -34,6 +39,8 @@ export interface MindNode {
 	collapsed: boolean;
 	/** Manual position of a central topic's center, in world coordinates; unset means auto-placed. */
 	pos?: { x: number; y: number };
+	/** Small or large media preset; unset means medium. */
+	size?: Exclude<CardSize, 'm'>;
 }
 
 /** A standalone card that is not part of any tree. */
@@ -44,6 +51,8 @@ export interface FloatingNode {
 	text: string;
 	x: number;
 	y: number;
+	/** Small or large media preset; unset means medium. */
+	size?: Exclude<CardSize, 'm'>;
 }
 
 export interface MindDoc {
@@ -64,18 +73,19 @@ export function shortId(prefix = 'f'): string {
 	return `${prefix}${Date.now().toString(36).slice(-4)}${seq.toString(36)}${Math.random().toString(36).slice(2, 4)}`;
 }
 
-export function createNode(text = '', pos?: { x: number; y: number }): MindNode {
+export function createNode(text = '', pos?: { x: number; y: number }, size?: CardSize): MindNode {
 	return {
 		id: uid(),
 		text,
 		children: [],
 		collapsed: false,
+		...(size && size !== 'm' ? { size } : {}),
 		...(pos ? { pos: { x: Math.round(pos.x), y: Math.round(pos.y) } } : {}),
 	};
 }
 
-export function createFloatingNode(text: string, x: number, y: number, stableId = shortId()): FloatingNode {
-	return { id: uid(), stableId, text, x: Math.round(x), y: Math.round(y) };
+export function createFloatingNode(text: string, x: number, y: number, stableId = shortId(), size?: CardSize): FloatingNode {
+	return { id: uid(), stableId, text, x: Math.round(x), y: Math.round(y), ...(size && size !== 'm' ? { size } : {}) };
 }
 
 const FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
@@ -95,6 +105,7 @@ interface ParsedMeta {
 	text: string;
 	stableId?: string;
 	pos?: { x: number; y: number };
+	size?: CardSize;
 }
 
 /** Splits a trailing `<!-- mm:... -->` comment off a heading or list item. */
@@ -103,17 +114,20 @@ function extractMeta(raw: string): ParsedMeta {
 	if (!m) return { text: raw.trim() };
 	const idMatch = /\bid=([A-Za-z0-9_-]+)/.exec(m[1]);
 	const posMatch = /\bpos=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/.exec(m[1]);
+	const sizeMatch = /\bsize=(s|m|l)\b/i.exec(m[1]);
 	return {
 		text: raw.slice(0, m.index).trim(),
 		stableId: idMatch?.[1],
 		pos: posMatch ? { x: Number(posMatch[1]), y: Number(posMatch[2]) } : undefined,
+		size: sizeMatch ? (sizeMatch[1].toLowerCase() as CardSize) : undefined,
 	};
 }
 
-function formatMeta(stableId?: string, pos?: { x: number; y: number }): string {
+function formatMeta(stableId?: string, pos?: { x: number; y: number }, size?: CardSize): string {
 	const parts: string[] = [];
 	if (stableId) parts.push(`id=${stableId}`);
 	if (pos) parts.push(`pos=${Math.round(pos.x)},${Math.round(pos.y)}`);
+	if (size && size !== 'm') parts.push(`size=${size}`);
 	return parts.length ? ` <!-- mm:${parts.join(' ')} -->` : '';
 }
 
@@ -121,10 +135,11 @@ class ListBuilder {
 	private stack: { indent: number; node: MindNode }[] = [];
 	constructor(private root: MindNode) {}
 
-	add(indent: number, text: string): MindNode {
+	add(indent: number, raw: string): MindNode {
+		const { text, size } = extractMeta(raw);
 		while (this.stack.length && this.stack[this.stack.length - 1].indent >= indent) this.stack.pop();
 		const parent = this.stack.length ? this.stack[this.stack.length - 1].node : this.root;
-		const node = createNode(text);
+		const node = createNode(text, undefined, size);
 		parent.children.push(node);
 		this.stack.push({ indent, node });
 		return node;
@@ -163,8 +178,8 @@ export function parseDoc(data: string, fallbackTitle: string): MindDoc {
 		}
 		const h1 = fence ? null : H1_RE.exec(line);
 		if (h1) {
-			const { text, pos } = extractMeta(h1[1]);
-			const root = createNode(text, pos);
+			const { text, pos, size } = extractMeta(h1[1]);
+			const root = createNode(text, pos, size);
 			roots.push(root);
 			list = new ListBuilder(root);
 			inFloating = false;
@@ -182,10 +197,10 @@ export function parseDoc(data: string, fallbackTitle: string): MindDoc {
 		const m = LIST_RE.exec(line);
 		if (m) {
 			if (inFloating) {
-				const { text, stableId, pos } = extractMeta((m[2] ?? '').trim());
+				const { text, stableId, pos, size } = extractMeta((m[2] ?? '').trim());
 				// A copied line repeats its mm:id; give the copy its own so the cards stay distinct.
 				const id = stableId && !seenFloatingIds.has(stableId) ? stableId : undefined;
-				lastFloating = createFloatingNode(text, pos?.x ?? 0, pos?.y ?? floating.length * 140, id);
+				lastFloating = createFloatingNode(text, pos?.x ?? 0, pos?.y ?? floating.length * 140, id, size);
 				seenFloatingIds.add(lastFloating.stableId);
 				floating.push(lastFloating);
 				continue;
@@ -202,7 +217,8 @@ export function parseDoc(data: string, fallbackTitle: string): MindDoc {
 		// Indented continuation of a list item.
 		if (/^[ \t]+\S/.test(line)) {
 			if (inFloating && lastFloating) {
-				const { text, stableId, pos } = extractMeta(line.trim());
+				const { text, stableId, pos, size } = extractMeta(line.trim());
+				if (size) lastFloating.size = size === 'm' ? undefined : size;
 				lastFloating.text = `${lastFloating.text} ${text}`.trim();
 				if (stableId) lastFloating.stableId = stableId;
 				if (pos) {
@@ -212,7 +228,9 @@ export function parseDoc(data: string, fallbackTitle: string): MindDoc {
 				continue;
 			}
 			if (!inFloating && lastNode) {
-				lastNode.text = `${lastNode.text} ${line.trim()}`.trim();
+				const { text, size } = extractMeta(line.trim());
+				if (size && size !== 'm') lastNode.size = size;
+				lastNode.text = `${lastNode.text} ${text}`.trim();
 				continue;
 			}
 		}
@@ -234,7 +252,7 @@ export function parseDoc(data: string, fallbackTitle: string): MindDoc {
 export function toMarkdownList(nodes: MindNode[], depth = 0): string {
 	const lines: string[] = [];
 	const walk = (n: MindNode, d: number) => {
-		lines.push(`${'\t'.repeat(d)}- ${n.text}`.trimEnd());
+		lines.push(`${'\t'.repeat(d)}- ${n.text}${formatMeta(undefined, undefined, n.size)}`.trimEnd());
 		n.children.forEach((c) => walk(c, d + 1));
 	};
 	nodes.forEach((n) => walk(n, depth));
@@ -247,13 +265,13 @@ export function serializeDoc(doc: MindDoc): string {
 	const roots = doc.roots.length ? doc.roots : [createNode('Untitled')];
 	roots.forEach((root, i) => {
 		if (i > 0) parts.push('');
-		parts.push(`# ${root.text.trim() || 'Untitled'}${formatMeta(undefined, root.pos)}`);
+		parts.push(`# ${root.text.trim() || 'Untitled'}${formatMeta(undefined, root.pos, root.size)}`);
 		const list = toMarkdownList(root.children);
 		if (list) parts.push('', list);
 	});
 	if (doc.floating.length) {
 		parts.push('', '## Floating', '');
-		for (const f of doc.floating) parts.push(`- ${f.text}${formatMeta(f.stableId, { x: f.x, y: f.y })}`.trimEnd());
+		for (const f of doc.floating) parts.push(`- ${f.text}${formatMeta(f.stableId, { x: f.x, y: f.y }, f.size)}`.trimEnd());
 	}
 	if (doc.extra) parts.push('', doc.extra);
 	return parts.join('\n') + '\n';
@@ -278,6 +296,7 @@ export function cloneTree(node: MindNode): MindNode {
 		text: node.text,
 		collapsed: node.collapsed,
 		...(node.pos ? { pos: { ...node.pos } } : {}),
+		...(node.size ? { size: node.size } : {}),
 		children: node.children.map(cloneTree),
 	};
 }

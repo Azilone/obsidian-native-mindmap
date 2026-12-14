@@ -16,6 +16,7 @@ import {
 import type MindmapPlugin from './main';
 import { LAYOUTS, layoutForest, normalizeLayout, type LayoutMode, type LayoutOptions, type Placed, type Side, type Size } from './layout';
 import {
+	type CardSize,
 	type FloatingNode,
 	type MindDoc,
 	type MindNode,
@@ -46,6 +47,7 @@ interface NodeView {
 	el: HTMLDivElement;
 	content: HTMLDivElement;
 	toggle: HTMLDivElement;
+	sizeBar: HTMLDivElement;
 	renderedText: string | null;
 	renderSeq: number;
 	pendingText: string | null;
@@ -453,6 +455,41 @@ export class MindmapView extends TextFileView {
 		return this.nodes.get(id)?.text ?? this.floatings.get(id)?.text;
 	}
 
+	private getNodeSize(id: string): CardSize {
+		return this.nodes.get(id)?.size ?? this.floatings.get(id)?.size ?? 'm';
+	}
+
+	async setNodeSize(id: string, size: CardSize) {
+		const target = this.nodes.get(id) ?? this.floatings.get(id);
+		if (!target) return;
+		const next = size === 'm' ? undefined : size;
+		if (target.size === next) return;
+		await this.mutate(() => {
+			if (next) target.size = next;
+			else delete target.size;
+		});
+	}
+
+	/** Whether the card shows media that the S / M / L presets can resize. */
+	private hasMediaContent(id: string, nv: NodeView): boolean {
+		if (nv.content.querySelector('img, video, iframe, .internal-embed, .markdown-embed, .pdf-embed')) return true;
+		// Embeds are rendered asynchronously, so fall back to the source text.
+		return /!\[\[|!\[[^\]]*\]\(/.test(this.getNodeText(id) ?? '');
+	}
+
+	private applySizeState(id: string, nv: NodeView, size: CardSize | undefined) {
+		const active: CardSize = size ?? 'm';
+		const showBar = this.hasMediaContent(id, nv);
+		nv.el.toggleClass('mm-has-media', showBar);
+		nv.el.toggleClass('mm-size-s', active === 's');
+		nv.el.toggleClass('mm-size-m', active === 'm');
+		nv.el.toggleClass('mm-size-l', active === 'l');
+		nv.sizeBar.toggleClass('is-hidden', !showBar);
+		for (const btn of Array.from(nv.sizeBar.children) as HTMLElement[]) {
+			btn.toggleClass('is-active', btn.dataset.size === active);
+		}
+	}
+
 	/** The central topic of the tree a topic belongs to. */
 	private rootOfNode(id: string | null): MindNode | undefined {
 		let cur = id ? this.nodes.get(id) : undefined;
@@ -529,6 +566,7 @@ export class MindmapView extends TextFileView {
 			el.toggleClass('is-selected', this.selection.has(id));
 			el.style.setProperty('--mm-branch', this.branchColor(v));
 			this.updateToggle(nv, v);
+			this.applySizeState(id, nv, v.node.size);
 			if (this.editing?.id !== id && nv.renderedText !== v.node.text && nv.pendingText !== v.node.text) {
 				jobs.push(this.renderContent(nv, v.node.text));
 			}
@@ -543,6 +581,7 @@ export class MindmapView extends TextFileView {
 			nv.el.addClass('mm-floating');
 			nv.el.toggleClass('is-selected', this.selection.has(f.id));
 			nv.toggle.addClass('is-hidden');
+			this.applySizeState(f.id, nv, f.size);
 			if (this.editing?.id !== f.id && nv.renderedText !== f.text && nv.pendingText !== f.text) {
 				jobs.push(this.renderContent(nv, f.text));
 			}
@@ -575,7 +614,26 @@ export class MindmapView extends TextFileView {
 		el.dataset.id = id;
 		const content = el.createDiv({ cls: 'mm-content' });
 		const toggle = el.createDiv({ cls: 'mm-toggle' });
-		const nv: NodeView = { el, content, toggle, renderedText: null, renderSeq: 0, pendingText: null, component: null };
+		const sizeBar = el.createDiv({ cls: ['mm-size-bar', 'is-hidden'] });
+		for (const sz of ['s', 'm', 'l'] as CardSize[]) {
+			const btn = sizeBar.createEl('button', {
+				cls: 'mm-size-btn',
+				text: sz.toUpperCase(),
+				attr: { type: 'button', title: `Size ${sz.toUpperCase()}` },
+			});
+			btn.dataset.size = sz;
+			// Keep the press from starting a node drag or a selection change.
+			btn.addEventListener('pointerdown', (e) => {
+				e.stopPropagation();
+				e.preventDefault();
+			});
+			btn.addEventListener('click', (e) => {
+				e.stopPropagation();
+				e.preventDefault();
+				void this.setNodeSize(id, sz);
+			});
+		}
+		const nv: NodeView = { el, content, toggle, sizeBar, renderedText: null, renderSeq: 0, pendingText: null, component: null };
 
 		content.addEventListener('input', () => {
 			if (this.editing?.id === id) this.scheduleRelayout();
@@ -627,6 +685,8 @@ export class MindmapView extends TextFileView {
 		while (source.firstChild) nv.content.appendChild(source.firstChild);
 		nv.content.toggleClass('is-empty', !text.trim());
 		nv.renderedText = text;
+		const nodeId = nv.el.dataset.id;
+		if (nodeId) this.applySizeState(nodeId, nv, this.getNodeSize(nodeId));
 		// Content finished after the last layout (or an embed loaded late): re-layout if the size changed.
 		const placed = this.layout.get(nv.el.dataset.id ?? '');
 		if (placed && (placed.w !== nv.el.offsetWidth || placed.h !== nv.el.offsetHeight)) this.scheduleRelayout();
@@ -1649,7 +1709,7 @@ export class MindmapView extends TextFileView {
 		const target = e.target as HTMLElement;
 		if (this.editing && target.closest('.is-editing')) return;
 		if (this.editing) this.commitEdit();
-		if (target.closest('.mm-toggle')) return;
+		if (target.closest('.mm-toggle') || target.closest('.mm-size-bar')) return;
 		if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
 		// Links stay clickable: only capture the pointer once a drag really starts.
 		const onLink = !!target.closest('a');
@@ -2024,9 +2084,29 @@ export class MindmapView extends TextFileView {
 		const node = id ? this.nodes.get(id) : undefined;
 		const menu = new Menu();
 
+		const addSizeMenuItems = (targetId: string) => {
+			const nv = this.views.get(targetId);
+			if (!nv || !this.hasMediaContent(targetId, nv)) return;
+			const current = this.getNodeSize(targetId);
+			menu.addSeparator();
+			for (const [sz, title] of [
+				['s', 'Size: Small (S)'],
+				['m', 'Size: Medium (M)'],
+				['l', 'Size: Large (L)'],
+			] as [CardSize, string][]) {
+				menu.addItem((i) =>
+					i
+						.setTitle(title)
+						.setIcon(current === sz ? 'check' : 'image')
+						.onClick(() => this.setNodeSize(targetId, sz)),
+				);
+			}
+		};
+
 		if (id && this.floatings.has(id)) {
 			this.select(id, false);
 			menu.addItem((i) => i.setTitle('Edit').setIcon('pencil').onClick(() => this.startEdit(id, 'select')));
+			addSizeMenuItems(id);
 			menu.addSeparator();
 			menu.addItem((i) =>
 				i.setTitle('Delete floating card').setIcon('trash-2').setWarning(true).onClick(() => this.deleteNode(id)),
@@ -2048,6 +2128,7 @@ export class MindmapView extends TextFileView {
 						.onClick(() => this.toggleCollapse(id)),
 				);
 			}
+			addSizeMenuItems(id);
 			menu.addSeparator();
 			menu.addItem((i) => i.setTitle('Copy as Markdown').setIcon('copy').onClick(() => this.copy(id)));
 			if (!isRoot) menu.addItem((i) => i.setTitle('Cut').setIcon('scissors').onClick(() => this.cut(id)));
