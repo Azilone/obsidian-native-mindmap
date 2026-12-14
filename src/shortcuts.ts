@@ -12,6 +12,8 @@ const SECTIONS: [string, [string, string][]][] = [
 			['Shift Enter', 'Add sibling above'],
 			['Space', 'Edit topic (tap)'],
 			['F2', 'Edit topic'],
+			[`${MOD} Shift L`, 'Connect topic to another topic'],
+			['F2 on a connection', 'Edit its label'],
 			['Delete', 'Delete topic'],
 			['Shift Tab', 'Move up one level'],
 			[`${ALT} ↑`, 'Move topic up'],

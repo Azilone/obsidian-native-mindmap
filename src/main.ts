@@ -316,6 +316,7 @@ export default class MindmapPlugin extends Plugin {
 		viewCommand('collapse-all', 'Collapse all topics', (v) => v.collapseAll());
 		viewCommand('add-child', 'Add child topic', (v) => v.selected && v.addTopic(v.selected));
 		viewCommand('add-sibling', 'Add sibling topic', (v) => v.selected && v.addSibling(v.selected));
+		viewCommand('connect-topic', 'Connect selected topic to another topic', (v) => v.selected && v.startConnecting(v.selected));
 		viewCommand('edit-topic', 'Edit selected topic', (v) => v.selected && v.startEdit(v.selected, 'select'));
 		viewCommand('toggle-fold', 'Fold / unfold selected topic', (v) => v.selected && v.toggleCollapse(v.selected));
 		viewCommand('undo', 'Undo', (v) => v.undo());
