@@ -24,6 +24,8 @@ const SECTIONS: [string, [string, string][]][] = [
 			['← ↑ → ↓', 'Move selection'],
 			['Esc', 'Clear selection'],
 			['Home', 'Select central topic'],
+			[`${MOD} Enter`, 'Open YouTube video'],
+			['Double click', 'Open YouTube video, or edit topic'],
 			[`${MOD} .`, 'Fold / unfold'],
 			['Drag', 'Move topic (drop on, above or below)'],
 			['Drag empty space', 'Select several topics'],
