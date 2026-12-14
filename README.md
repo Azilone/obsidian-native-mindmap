@@ -75,6 +75,7 @@ The note opens as a mindmap wherever Obsidian opens it: file explorer, links, qu
 - **Multi-select** with a drag rectangle, `Shift` click or `Mod A`, then delete, copy, fold or drag topics together.
 - **Undo / redo**, plus copy / cut / paste as Markdown lists (paste a list from anywhere to grow a branch instantly).
 - **Fold and unfold** branches, with a count of hidden topics.
+- **Cross-links**: connect any two topics with a curved dashed arrow (`Mod Shift L` or *Connect to…* in the right-click menu), drag its middle handle to bend it, and edit its label, reverse or delete it.
 - **Canvas-like navigation**: pan, zoom, pinch, dot grid, floating zoom controls, zoom to fit / selection.
 - **Three layouts**, selectable per map.
 - **Mobile and tablet** friendly.
@@ -115,6 +116,7 @@ Several mindmaps can live on the same canvas next to your other cards. Only edge
 | `Shift Tab` | Move up one level |
 | `Esc` / `Home` | Clear selection / select central topic |
 | `Mod .` | Fold / unfold |
+| `Mod Shift L` | Connect the selected topic to another topic |
 | `Mod Z` / `Mod Shift Z` | Undo / redo |
 | `Mod C / X / V` | Copy / cut / paste (Markdown lists) |
 | `Shift 1` / `Shift 2` | Zoom to fit / to selection |
@@ -162,6 +164,16 @@ Then enable **Native Mindmap** in *Settings → Community plugins*. The [Hot Rel
 - Fold state is kept per session and isn't written to the file.
 - Lines in the note that aren't part of the list are kept and written back after the list.
 - Multi-line list items are joined onto one line.
+- Cross-links are stored at the end of the note in one HTML comment, and only the linked topics get an id comment. Both are invisible when the note is rendered; a note without links is written exactly as before.
+
+  ```markdown
+  - Ideas <!-- mm:id=n1 -->
+  - Tasks <!-- mm:id=n2 -->
+
+  <!-- mm:links
+  n1 -> n2 : "label" @bend=120,-40
+  -->
+  ```
 
 ## Contributing & maintenance
 

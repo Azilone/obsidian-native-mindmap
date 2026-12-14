@@ -1,9 +1,11 @@
 import {
+	type App,
 	Component,
 	HoverPopover,
 	Keymap,
 	MarkdownRenderer,
 	Menu,
+	Modal,
 	Platform,
 	TextFileView,
 	WorkspaceLeaf,
@@ -14,15 +16,20 @@ import type MindmapPlugin from './main';
 import { LAYOUTS, layoutTree, normalizeLayout, type LayoutMode, type LayoutOptions, type Placed, type Side, type Size } from './layout';
 import {
 	type MindDoc,
+	type MindLink,
 	type MindNode,
+	cloneLinks,
 	cloneTree,
 	countDescendants,
 	createNode,
 	parseDoc,
 	parseFragment,
+	newStableId,
 	reuseIds,
+	reuseLinkIds,
 	serializeDoc,
 	toMarkdownList,
+	uid,
 } from './model';
 import { ShortcutsModal } from './shortcuts';
 
@@ -48,6 +55,7 @@ interface NodeView {
 
 interface Snapshot {
 	tree: MindNode;
+	links: MindLink[];
 	selected: string | null;
 }
 
@@ -90,6 +98,28 @@ interface DragState {
 	target: DropTarget | null;
 }
 
+interface BendDrag {
+	linkId: string;
+	pointerId: number;
+	/** Midpoint between the two topics' anchors; the bend is measured from it. */
+	mid: Point;
+	snapshot: Snapshot;
+	moved: boolean;
+}
+
+interface Connecting {
+	fromId: string;
+	preview: SVGPathElement;
+	cursor: Point;
+}
+
+interface LinkGeometry {
+	d: string;
+	/** Where the curve passes at its middle: the bend handle and the label sit here. */
+	middle: Point;
+	mid: Point;
+}
+
 interface PanState {
 	pointerId: number;
 	start: Point;
@@ -116,6 +146,42 @@ interface InternalPlugins {
 	getPluginById?(id: string): { instance?: { openGlobalSearch?(query: string): void } } | null;
 }
 
+class LinkLabelModal extends Modal {
+	constructor(
+		app: App,
+		private initial: string,
+		private onSubmit: (label: string) => void,
+	) {
+		super(app);
+	}
+
+	onOpen() {
+		this.titleEl.setText('Connection label');
+		const input = this.contentEl.createEl('input', {
+			type: 'text',
+			cls: 'mm-link-label-input',
+			attr: { placeholder: 'Label (leave empty to remove)' },
+		});
+		input.value = this.initial;
+		const row = this.contentEl.createDiv({ cls: 'mm-link-label-actions' });
+		const save = () => {
+			this.close();
+			this.onSubmit(input.value.trim());
+		};
+		row.createEl('button', { text: 'Cancel' }).addEventListener('click', () => this.close());
+		row.createEl('button', { cls: 'mod-cta', text: 'Save' }).addEventListener('click', save);
+		input.addEventListener('keydown', (e) => {
+			if (e.key !== 'Enter' || e.isComposing) return;
+			e.preventDefault();
+			save();
+		});
+		window.setTimeout(() => {
+			input.focus();
+			input.select();
+		}, 0);
+	}
+}
+
 export class MindmapView extends TextFileView {
 	plugin: MindmapPlugin;
 	hoverPopover: HoverPopover | null = null;
@@ -125,6 +191,11 @@ export class MindmapView extends TextFileView {
 	private parents = new Map<string, MindNode | null>();
 	private views = new Map<string, NodeView>();
 	private edges = new Map<string, SVGPathElement>();
+	/** Marker ids are document-wide, and hidden tabs stay mounted, so each view needs its own. */
+	private markerId = `mm-arrow-${uid()}`;
+	private selectedLinkId: string | null = null;
+	private bendDrag: BendDrag | null = null;
+	private connecting: Connecting | null = null;
 	private layout = new Map<string, Placed>();
 	/** Selected topics; `selectedId` is the anchor that keyboard actions apply to. */
 	private selection = new Set<string>();
@@ -160,6 +231,8 @@ export class MindmapView extends TextFileView {
 	private viewportEl!: HTMLDivElement;
 	private worldEl!: HTMLDivElement;
 	private edgesEl!: SVGSVGElement;
+	private linksEl!: SVGSVGElement;
+	private linkLabelsEl!: HTMLDivElement;
 	private nodesEl!: HTMLDivElement;
 	private zoomLabel!: HTMLElement;
 
@@ -189,7 +262,10 @@ export class MindmapView extends TextFileView {
 
 	setViewData(data: string, clear: boolean): void {
 		const doc = parseDoc(data, this.file?.basename ?? 'Mindmap');
-		if (!clear && this.doc) reuseIds(this.doc.root, doc.root);
+		if (!clear && this.doc) {
+			reuseIds(this.doc.root, doc.root);
+			reuseLinkIds(this.doc.links, doc.links);
+		}
 		if (clear) this.reset();
 		this.doc = doc;
 		if (clear) this.selectedId = null;
@@ -203,6 +279,10 @@ export class MindmapView extends TextFileView {
 
 	private reset() {
 		this.editing = null;
+		this.cancelConnecting();
+		this.selectedLinkId = null;
+		this.linksEl.querySelectorAll('.mm-link-group').forEach((el) => el.remove());
+		this.linkLabelsEl.empty();
 		this.undoStack = [];
 		this.redoStack = [];
 		this.needsFit = true;
@@ -284,6 +364,9 @@ export class MindmapView extends TextFileView {
 		this.worldEl = this.viewportEl.createDiv({ cls: 'mm-world' });
 		this.edgesEl = this.worldEl.createSvg('svg', { cls: 'mm-edges' });
 		this.nodesEl = this.worldEl.createDiv({ cls: 'mm-nodes' });
+		this.linksEl = this.worldEl.createSvg('svg', { cls: 'mm-links' });
+		this.buildLinkMarkers();
+		this.linkLabelsEl = this.worldEl.createDiv({ cls: 'mm-link-labels' });
 
 		const controls = this.contentEl.createDiv({ cls: 'mm-controls' });
 		const button = (icon: string, label: string, cb: () => void) => {
@@ -676,6 +759,7 @@ export class MindmapView extends TextFileView {
 			void this.worldEl.offsetWidth;
 			this.contentEl.removeClass('mm-no-anim');
 		}
+		this.renderLinks();
 	}
 
 	private nodeTransform(x: number, yCenter: number, h: number, scale: number) {
@@ -867,6 +951,10 @@ export class MindmapView extends TextFileView {
 		for (const id of next) this.views.get(id)?.el.addClass('is-selected');
 		this.selection = next;
 		this.anchorId = anchor;
+		if (next.size && this.selectedLinkId) {
+			this.selectedLinkId = null;
+			this.renderLinks();
+		}
 	}
 
 	/** Selected topics without the ones already inside another selected branch. */
@@ -965,6 +1053,7 @@ export class MindmapView extends TextFileView {
 
 	private deselect() {
 		this.setSelection([], null);
+		this.selectLink(null);
 	}
 
 	// ─── Editing ───────────────────────────────────────────────────────────────
@@ -1091,7 +1180,7 @@ export class MindmapView extends TextFileView {
 	// ─── Tree operations ───────────────────────────────────────────────────────
 
 	private snapshot(): Snapshot {
-		return { tree: cloneTree(this.doc!.root), selected: this.selectedId };
+		return { tree: cloneTree(this.doc!.root), links: cloneLinks(this.doc!.links), selected: this.selectedId };
 	}
 
 	private pushUndo(s: Snapshot) {
@@ -1157,6 +1246,7 @@ export class MindmapView extends TextFileView {
 		const idx = parent.children.indexOf(node);
 		const next = parent.children[idx + 1] ?? parent.children[idx - 1] ?? parent;
 		await this.mutate(() => {
+			this.dropLinksOf([node]);
 			parent.children.splice(idx, 1);
 			this.selectedId = next.id;
 		});
@@ -1164,10 +1254,12 @@ export class MindmapView extends TextFileView {
 
 	/** Delete every selected branch at once (one undo step). */
 	async deleteSelection() {
+		if (this.selectedLinkId) return this.deleteLink(this.selectedLinkId);
 		const branches = this.selectedBranches();
 		if (branches.length <= 1) return branches[0] && this.deleteNode(branches[0].id);
 		const parent = this.parents.get(branches[0].id);
 		await this.mutate(() => {
+			this.dropLinksOf(branches);
 			for (const n of branches) this.parents.get(n.id)?.children.remove(n);
 			this.selectedId = parent && this.nodes.has(parent.id) ? parent.id : null;
 		});
@@ -1268,6 +1360,7 @@ export class MindmapView extends TextFileView {
 	private restore(s: Snapshot) {
 		if (!this.doc) return;
 		this.doc.root = cloneTree(s.tree);
+		this.doc.links = cloneLinks(s.links);
 		this.selectedId = s.selected;
 		this.requestSave();
 		void this.render(true).then(() => this.selectedId && this.ensureVisible(this.selectedId));
@@ -1325,6 +1418,7 @@ export class MindmapView extends TextFileView {
 			e.stopPropagation();
 			void fn();
 		};
+		if (key === 'Escape' && this.connecting) return run(() => this.cancelConnecting());
 
 		if (mod && !e.altKey) {
 			const k = key.toLowerCase();
@@ -1333,6 +1427,7 @@ export class MindmapView extends TextFileView {
 			if (k === 'c' && sel) return run(() => this.copy(sel.id));
 			if (k === 'x' && sel) return run(() => this.cut(sel.id));
 			if (k === 'v') return run(() => this.paste());
+			if (e.shiftKey && k === 'l' && sel) return run(() => this.startConnecting(sel.id));
 			if ((key === '.' || e.code === 'Period') && sel) {
 				return run(() => {
 					for (const id of this.selection) this.toggleCollapse(id);
@@ -1362,6 +1457,7 @@ export class MindmapView extends TextFileView {
 				e.stopPropagation();
 				return;
 			case 'F2':
+				if (this.selectedLinkId) return run(() => this.editLinkLabel(this.selectedLinkId!));
 				return run(() => sel && this.startEdit(sel.id, 'end'));
 			case 'Backspace':
 			case 'Delete':
@@ -1383,7 +1479,7 @@ export class MindmapView extends TextFileView {
 			case 'ArrowRight':
 				return run(() => this.navigate('right'));
 			case 'Escape':
-				if (sel) run(() => this.deselect());
+				if (sel || this.selectedLinkId) run(() => this.deselect());
 				return;
 			case 'Home':
 				return run(() => this.select(this.doc!.root.id));
@@ -1422,6 +1518,7 @@ export class MindmapView extends TextFileView {
 		if (this.editing) this.commitEdit();
 		if (target.closest('.mm-toggle')) return;
 		if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
+		if (e.button === 0 && !this.space && this.onLinkPointerDown(e, target)) return;
 		// Links stay clickable: only capture the pointer once a drag really starts.
 		const onLink = !!target.closest('a');
 
@@ -1476,6 +1573,11 @@ export class MindmapView extends TextFileView {
 	}
 
 	private onPointerMove(e: PointerEvent) {
+		if (this.connecting) {
+			this.connecting.cursor = this.toWorld(this.toViewport(e));
+			this.updateConnectingPreview();
+		}
+		if (this.bendDrag?.pointerId === e.pointerId) return this.moveBend(this.bendDrag, this.toWorld(this.toViewport(e)));
 		if (!this.pointers.has(e.pointerId)) return;
 		const pt = this.toViewport(e);
 		this.pointers.set(e.pointerId, pt);
@@ -1549,6 +1651,18 @@ export class MindmapView extends TextFileView {
 	}
 
 	private onPointerUp(e: PointerEvent) {
+		const bd = this.bendDrag;
+		if (bd?.pointerId === e.pointerId) {
+			this.bendDrag = null;
+			if (this.viewportEl.hasPointerCapture(e.pointerId)) this.viewportEl.releasePointerCapture(e.pointerId);
+			if (!bd.moved) return;
+			if (e.type === 'pointercancel') this.restore(bd.snapshot);
+			else {
+				this.pushUndo(bd.snapshot);
+				this.requestSave();
+			}
+			return;
+		}
 		this.pointers.delete(e.pointerId);
 		if (this.viewportEl.hasPointerCapture(e.pointerId)) this.viewportEl.releasePointerCapture(e.pointerId);
 
@@ -1726,9 +1840,23 @@ export class MindmapView extends TextFileView {
 		const target = e.target as HTMLElement;
 		if (this.editing && target.closest('.is-editing')) return;
 		e.preventDefault();
+		this.cancelConnecting();
+		const menu = new Menu();
+		const linkId = (target.closest('.mm-link-hit, .mm-link-label, .mm-link-handle') as HTMLElement | null)?.dataset.linkId;
+		if (linkId) {
+			this.selectLink(linkId);
+			menu.addItem((i) => i.setTitle('Edit label').setIcon('tag').onClick(() => this.editLinkLabel(linkId)));
+			menu.addItem((i) => i.setTitle('Reverse arrow').setIcon('arrow-left-right').onClick(() => this.reverseLink(linkId)));
+			menu.addItem((i) => i.setTitle('Reset curve').setIcon('rotate-ccw').onClick(() => this.resetLinkBend(linkId)));
+			menu.addSeparator();
+			menu.addItem((i) =>
+				i.setTitle('Delete connection').setIcon('trash-2').setWarning(true).onClick(() => this.deleteLink(linkId)),
+			);
+			menu.showAtMouseEvent(e);
+			return;
+		}
 		const id = (target.closest('.mm-node') as HTMLElement | null)?.dataset.id;
 		const node = id ? this.nodes.get(id) : undefined;
-		const menu = new Menu();
 
 		if (id && node) {
 			this.select(id, false);
@@ -1738,6 +1866,7 @@ export class MindmapView extends TextFileView {
 				menu.addItem((i) => i.setTitle('Add sibling').setIcon('plus').onClick(() => this.addSibling(id)));
 			}
 			menu.addItem((i) => i.setTitle('Edit').setIcon('pencil').onClick(() => this.startEdit(id, 'select')));
+			menu.addItem((i) => i.setTitle('Connect to…').setIcon('git-pull-request-arrow').onClick(() => this.startConnecting(id)));
 			if (!isRoot && node.children.length) {
 				menu.addItem((i) =>
 					i
@@ -1766,6 +1895,230 @@ export class MindmapView extends TextFileView {
 			);
 		}
 		menu.showAtMouseEvent(e);
+	}
+
+	// ─── Cross-links ───────────────────────────────────────────────────────────
+
+	private buildLinkMarkers() {
+		const defs = this.linksEl.createSvg('defs');
+		for (const [id, cls] of [
+			[this.markerId, 'mm-link-arrow-fill'],
+			[`${this.markerId}-selected`, 'mm-link-arrow-fill-selected'],
+		]) {
+			const marker = defs.createSvg('marker', { attr: { id, viewBox: '0 0 10 10', refX: '8.5', refY: '5', markerWidth: '7', markerHeight: '7', orient: 'auto' } });
+			marker.createSvg('path', { cls: [cls], attr: { d: 'M 1 1.5 L 9 5 L 1 8.5 z' } });
+		}
+	}
+
+	private selectLink(id: string | null) {
+		if (this.selectedLinkId === id) return;
+		if (id) this.setSelection([], null);
+		this.selectedLinkId = id;
+		this.renderLinks();
+	}
+
+	private nodeIdOfStable(stableId: string): string | undefined {
+		for (const [id, n] of this.nodes) if (n.stableId === stableId) return id;
+		return undefined;
+	}
+
+	/** Links whose endpoint is in one of these branches die with it. */
+	private dropLinksOf(branches: MindNode[]) {
+		const gone = new Set<string>();
+		const walk = (n: MindNode) => {
+			if (n.stableId) gone.add(n.stableId);
+			n.children.forEach(walk);
+		};
+		branches.forEach(walk);
+		this.doc!.links = this.doc!.links.filter((l) => !gone.has(l.from) && !gone.has(l.to));
+	}
+
+	startConnecting(fromId: string) {
+		const p = this.layout.get(fromId);
+		if (!p) return;
+		this.cancelConnecting();
+		const preview = this.linksEl.createSvg('path', { cls: ['mm-link-preview'], attr: { 'marker-end': `url(#${this.markerId}-selected)` } });
+		this.connecting = { fromId, preview, cursor: { x: p.x + p.w / 2, y: p.y } };
+		this.viewportEl.addClass('is-connecting');
+		this.updateConnectingPreview();
+	}
+
+	private cancelConnecting() {
+		if (!this.connecting) return;
+		this.connecting.preview.remove();
+		this.connecting = null;
+		this.viewportEl.removeClass('is-connecting');
+	}
+
+	private updateConnectingPreview() {
+		const c = this.connecting;
+		const p = c && this.layout.get(c.fromId);
+		if (!c || !p) return;
+		const start = this.boxEdgePoint(p, c.cursor);
+		const ctrl = this.defaultControl(start, c.cursor);
+		c.preview.setAttribute('d', `M ${r1(start.x)} ${r1(start.y)} Q ${r1(ctrl.x)} ${r1(ctrl.y)} ${r1(c.cursor.x)} ${r1(c.cursor.y)}`);
+	}
+
+	/** Handles a press while connecting or on a link; returns true when it consumed the event. */
+	private onLinkPointerDown(e: PointerEvent, target: HTMLElement): boolean {
+		if (this.connecting) {
+			const nodeEl = target.closest('.mm-node') as HTMLElement | null;
+			const toId = nodeEl && !nodeEl.hasClass('mm-exiting') ? nodeEl.dataset.id : undefined;
+			const fromId = this.connecting.fromId;
+			this.cancelConnecting();
+			if (toId && this.nodes.has(toId)) void this.createLink(fromId, toId);
+			return true;
+		}
+		const handle = target.closest('.mm-link-handle') as SVGElement | null;
+		const link = handle && this.doc?.links.find((l) => l.id === handle.dataset.linkId);
+		const geom = link && this.linkGeometry(link);
+		if (link && geom) {
+			this.focusViewport();
+			this.bendDrag = { linkId: link.id, pointerId: e.pointerId, mid: geom.mid, snapshot: this.snapshot(), moved: false };
+			this.viewportEl.setPointerCapture(e.pointerId);
+			return true;
+		}
+		const hitId = (target.closest('.mm-link-hit, .mm-link-label') as HTMLElement | null)?.dataset.linkId;
+		if (hitId) {
+			this.focusViewport();
+			this.selectLink(hitId);
+			return true;
+		}
+		return false;
+	}
+
+	private moveBend(bd: BendDrag, w: Point) {
+		const link = this.doc?.links.find((l) => l.id === bd.linkId);
+		if (!link) return;
+		bd.moved = true;
+		// A quadratic curve passes halfway between its chord midpoint and its control point.
+		link.bend = { dx: Math.round((w.x - bd.mid.x) * 2), dy: Math.round((w.y - bd.mid.y) * 2) };
+		this.renderLinks();
+	}
+
+	private async createLink(fromId: string, toId: string) {
+		const doc = this.doc;
+		const from = this.nodes.get(fromId);
+		const to = this.nodes.get(toId);
+		if (!doc || !from || !to || from === to) return;
+		const existing = from.stableId && to.stableId && doc.links.find((l) => l.from === from.stableId && l.to === to.stableId);
+		if (existing) return this.selectLink(existing.id);
+		const link: MindLink = { id: uid(), from: '', to: '' };
+		await this.mutate(() => {
+			from.stableId ??= newStableId();
+			to.stableId ??= newStableId();
+			link.from = from.stableId;
+			link.to = to.stableId;
+			doc.links.push(link);
+		});
+		this.selectLink(link.id);
+	}
+
+	private async editLink(id: string, change: (l: MindLink) => void | false) {
+		const link = this.doc?.links.find((l) => l.id === id);
+		if (link) await this.mutate(() => change(link));
+	}
+
+	async deleteLink(id: string) {
+		await this.editLink(id, (l) => {
+			this.doc!.links = this.doc!.links.filter((x) => x !== l);
+		});
+	}
+
+	private reverseLink(id: string) {
+		return this.editLink(id, (l) => {
+			[l.from, l.to] = [l.to, l.from];
+		});
+	}
+
+	private resetLinkBend(id: string) {
+		return this.editLink(id, (l) => (l.bend ? void delete l.bend : false));
+	}
+
+	editLinkLabel(id: string) {
+		const link = this.doc?.links.find((l) => l.id === id);
+		if (!link) return;
+		new LinkLabelModal(this.app, link.label ?? '', (label) => {
+			void this.editLink(id, (l) => {
+				if (label === (l.label ?? '')) return false;
+				if (label) l.label = label;
+				else delete l.label;
+			});
+		}).open();
+	}
+
+	/** Where the line from a topic's center toward `toward` leaves its box. */
+	private boxEdgePoint(box: Placed, toward: Point): Point {
+		const cx = box.x + box.w / 2;
+		const dx = toward.x - cx;
+		const dy = toward.y - box.y;
+		if (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001) return { x: cx, y: box.y };
+		const t = Math.min(dx ? (box.w / 2 + 4) / Math.abs(dx) : Infinity, dy ? (box.h / 2 + 4) / Math.abs(dy) : Infinity);
+		return { x: cx + dx * t, y: box.y + dy * t };
+	}
+
+	/** Gentle default curve: control point pushed sideways (upward when level) from the midpoint. */
+	private defaultControl(a: Point, b: Point): Point {
+		const dx = b.x - a.x;
+		const dy = b.y - a.y;
+		const dist = Math.hypot(dx, dy) || 1;
+		const curve = clamp(dist * 0.22, 32, 110);
+		const sign = dx >= 0 ? 1 : -1;
+		return { x: (a.x + b.x) / 2 + (sign * dy * curve) / dist, y: (a.y + b.y) / 2 - (sign * dx * curve) / dist };
+	}
+
+	private linkGeometry(link: MindLink): LinkGeometry | null {
+		const fromId = this.nodeIdOfStable(link.from);
+		const toId = this.nodeIdOfStable(link.to);
+		const a = fromId && this.layout.get(fromId);
+		const b = toId && this.layout.get(toId);
+		if (!a || !b) return null;
+		const aCenter = { x: a.x + a.w / 2, y: a.y };
+		const bCenter = { x: b.x + b.w / 2, y: b.y };
+		const rough = this.defaultControl(this.boxEdgePoint(a, bCenter), this.boxEdgePoint(b, aCenter));
+		const mid0 = { x: (aCenter.x + bCenter.x) / 2, y: (aCenter.y + bCenter.y) / 2 };
+		const first = link.bend ? { x: mid0.x + link.bend.dx, y: mid0.y + link.bend.dy } : rough;
+		// Leave and arrive along the curve, not along the straight line between the centers.
+		const start = this.boxEdgePoint(a, first);
+		const end = this.boxEdgePoint(b, first);
+		const mid = { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 };
+		const ctrl = link.bend ? { x: mid.x + link.bend.dx, y: mid.y + link.bend.dy } : first;
+		const middle = { x: (start.x + end.x) / 4 + ctrl.x / 2, y: (start.y + end.y) / 4 + ctrl.y / 2 };
+		return { d: `M ${r1(start.x)} ${r1(start.y)} Q ${r1(ctrl.x)} ${r1(ctrl.y)} ${r1(end.x)} ${r1(end.y)}`, middle, mid };
+	}
+
+	private renderLinks() {
+		this.linksEl.querySelectorAll('.mm-link-group').forEach((el) => el.remove());
+		this.linkLabelsEl.empty();
+		if (!this.doc) return;
+		if (this.selectedLinkId && !this.doc.links.some((l) => l.id === this.selectedLinkId)) this.selectedLinkId = null;
+		for (const link of this.doc.links) {
+			const geom = this.linkGeometry(link);
+			if (!geom) continue;
+			const selected = this.selectedLinkId === link.id;
+			const group = this.linksEl.createSvg('g', { cls: selected ? ['mm-link-group', 'is-selected'] : 'mm-link-group' });
+			const hit = group.createSvg('path', { cls: ['mm-link-hit'], attr: { d: geom.d } });
+			hit.dataset.linkId = link.id;
+			group.createSvg('path', { cls: ['mm-link-path'], attr: { d: geom.d, 'marker-end': `url(#${this.markerId}${selected ? '-selected' : ''})` } });
+			if (selected) {
+				const handle = group.createSvg('circle', { cls: ['mm-link-handle'], attr: { cx: String(r1(geom.middle.x)), cy: String(r1(geom.middle.y)), r: '6' } });
+				handle.dataset.linkId = link.id;
+			}
+			if (link.label) {
+				const label = this.linkLabelsEl.createDiv({ cls: selected ? ['mm-link-label', 'is-selected'] : 'mm-link-label', text: link.label });
+				label.dataset.linkId = link.id;
+				// Selected links lift the label so it does not sit under the bend handle.
+				label.style.transform = `translate(${r1(geom.middle.x)}px, ${r1(geom.middle.y - (selected ? 18 : 0))}px) translate(-50%, -50%)`;
+			}
+		}
+		if (this.connecting) {
+			// The source may have been deleted, folded or undone away since connecting started.
+			if (!this.layout.has(this.connecting.fromId)) this.cancelConnecting();
+			else {
+				this.linksEl.appendChild(this.connecting.preview);
+				this.updateConnectingPreview();
+			}
+		}
 	}
 
 	// Public helpers for commands.
