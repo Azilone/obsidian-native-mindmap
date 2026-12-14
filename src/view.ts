@@ -1835,6 +1835,8 @@ export class MindmapView extends TextFileView {
 			d.origPos = card ? { x: card.x, y: card.y } : { x: p.x + p.w / 2, y: p.y };
 			d.snapshot = this.snapshot();
 			this.viewportEl.addClass('is-dragging');
+			// The card follows the pointer, not the 280ms transform transition.
+			nv.el.addClass('mm-entering');
 			return true;
 		}
 		if (!node || !this.parents.get(d.id)) return false;
@@ -1943,6 +1945,7 @@ export class MindmapView extends TextFileView {
 			this.viewportEl.removeClass('is-dragging');
 			window.cancelAnimationFrame(this.dragFrame);
 			this.dragFrame = 0;
+			this.views.get(d.id)?.el.removeClass('mm-entering');
 			if (cancelled && d.snapshot && this.doc) {
 				// Interrupted drag: put everything back and leave the file untouched.
 				this.doc.roots = d.snapshot.roots.map(cloneTree);

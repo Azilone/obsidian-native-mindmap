@@ -155,7 +155,10 @@ export function parseDoc(data: string, fallbackTitle: string): MindDoc {
 		// Inside a fenced code block `#` lines are code, not headings.
 		const fm = FENCE_RE.exec(line);
 		if (fm) {
-			if (!fence) fence = { ch: fm[1][0], len: fm[1].length };
+			// A backtick fence's info string cannot contain backticks; otherwise it is inline code.
+			if (!fence) {
+				if (fm[1][0] !== '`' || !fm[2].includes('`')) fence = { ch: fm[1][0], len: fm[1].length };
+			}
 			else if (fm[1][0] === fence.ch && fm[1].length >= fence.len && !fm[2].trim()) fence = null;
 		}
 		const h1 = fence ? null : H1_RE.exec(line);
