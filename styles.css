@@ -146,6 +146,25 @@
 	font-weight: 550;
 }
 
+/* Central topics are draggable */
+.mm-node.mm-d0 {
+	cursor: grab;
+}
+
+/* Floating standalone cards */
+.mm-node.mm-floating {
+	padding: 8px 12px;
+	border-radius: 10px;
+	background: var(--background-secondary);
+	border: 1.5px solid var(--background-modifier-border);
+	box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+	cursor: grab;
+}
+
+.mm-node.mm-floating:hover {
+	border-color: var(--interactive-accent);
+}
+
 /* Sub topics: text on a colored underline */
 .mm-node.mm-dn {
 	padding: 2px 4px 3px;
