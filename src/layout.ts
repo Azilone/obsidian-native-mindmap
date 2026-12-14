@@ -63,7 +63,7 @@ export function layoutTree<T extends TreeNode>(
 ): Map<string, Placed> {
 	const out = new Map<string, Placed>();
 	const heights = new Map<string, number>();
-	const kids = (n: TreeNode) => (n === root ? n.children : opt.kids ? opt.kids(n) : n.children);
+	const kids = (n: TreeNode) => (opt.kids ? opt.kids(n) : n.children);
 	const vGap = (depth: number) => (depth === 0 ? opt.vGap * 2 : depth === 1 ? opt.vGap * 1.3 : opt.vGap);
 	const hGap = (depth: number) => (depth === 0 ? opt.hGap * 1.4 : opt.hGap);
 

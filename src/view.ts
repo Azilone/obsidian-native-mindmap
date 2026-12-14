@@ -416,7 +416,7 @@ export class MindmapView extends TextFileView {
 		const out: Visible[] = [];
 		const walk = (n: MindNode, depth: number, branch: number) => {
 			out.push({ node: n, depth, branch });
-			if (depth > 0 && n.collapsed) return;
+			if (n.collapsed) return;
 			n.children.forEach((c, i) => walk(c, depth + 1, depth === 0 ? i : branch));
 		};
 		walk(root, 0, 0);
@@ -552,7 +552,7 @@ export class MindmapView extends TextFileView {
 	}
 
 	private updateToggle(nv: NodeView, v: Visible) {
-		const has = v.depth > 0 && v.node.children.length > 0;
+		const has = v.node.children.length > 0;
 		nv.toggle.toggleClass('is-hidden', !has);
 		nv.el.toggleClass('is-collapsed', has && v.node.collapsed);
 		nv.toggle.setText(has && v.node.collapsed ? String(countDescendants(v.node)) : '');
@@ -907,7 +907,7 @@ export class MindmapView extends TextFileView {
 			const side = dir === 'right' ? 1 : -1;
 			if (p.depth > 0 && p.side !== side) {
 				target = this.parents.get(id)?.id;
-			} else if (p.depth > 0 && node.collapsed && node.children.length) {
+			} else if (node.collapsed && node.children.length) {
 				this.toggleCollapse(id);
 				return;
 			} else {
@@ -1222,7 +1222,7 @@ export class MindmapView extends TextFileView {
 
 	toggleCollapse(id: string) {
 		const node = this.nodes.get(id);
-		if (!node || node === this.doc?.root || !node.children.length) return;
+		if (!node || !node.children.length) return;
 		node.collapsed = !node.collapsed;
 		void this.render(true).then(() => this.ensureVisible(id));
 	}
@@ -1230,7 +1230,9 @@ export class MindmapView extends TextFileView {
 	private setAllCollapsed(collapsed: boolean) {
 		if (!this.doc) return;
 		const walk = (n: MindNode, depth: number) => {
-			if (depth > 0) n.collapsed = collapsed && n.children.length > 0;
+			// Collapse all keeps the central topic open so the map never goes blank.
+			if (depth === 0 && !collapsed) n.collapsed = false;
+			else if (depth > 0) n.collapsed = collapsed && n.children.length > 0;
 			n.children.forEach((c) => walk(c, depth + 1));
 		};
 		walk(this.doc.root, 0);
@@ -1738,7 +1740,7 @@ export class MindmapView extends TextFileView {
 				menu.addItem((i) => i.setTitle('Add sibling').setIcon('plus').onClick(() => this.addSibling(id)));
 			}
 			menu.addItem((i) => i.setTitle('Edit').setIcon('pencil').onClick(() => this.startEdit(id, 'select')));
-			if (!isRoot && node.children.length) {
+			if (node.children.length) {
 				menu.addItem((i) =>
 					i
 						.setTitle(node.collapsed ? 'Expand' : 'Collapse')
