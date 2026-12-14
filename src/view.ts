@@ -679,18 +679,19 @@ export class MindmapView extends TextFileView {
 	}
 
 	private nodeTransform(x: number, yCenter: number, h: number, scale: number) {
-		return `translate(${r1(x)}px, ${r1(yCenter - h / 2)}px) scale(${scale})`;
+		return `translate(${r1(x)}px, ${Math.round(yCenter - h / 2)}px) scale(${scale})`;
 	}
 
 	/** Point on a topic's box where an edge attaches on `side`. */
 	private anchor(p: Placed, side: Side, outgoing: boolean): Point {
-		// Edges tuck slightly under boxed topics; underlined topics attach to the underline.
+		// Edges tuck slightly under boxed topics; underlined topics attach to the underline center.
 		const inset = p.depth === 0 ? (outgoing ? 12 : 0) : p.depth === 1 ? 3 : 0;
+		const underlineY = Math.round(p.y - p.h / 2) + p.h - 1;
 		switch (side) {
 			case 'left':
-				return { x: p.x + inset, y: p.depth >= 2 ? p.y + p.h / 2 - 1 : p.y };
+				return { x: p.x + inset, y: p.depth >= 2 ? underlineY : p.y };
 			case 'right':
-				return { x: p.x + p.w - inset, y: p.depth >= 2 ? p.y + p.h / 2 - 1 : p.y };
+				return { x: p.x + p.w - inset, y: p.depth >= 2 ? underlineY : p.y };
 			case 'top':
 				return { x: p.x + p.w / 2, y: p.y - p.h / 2 + inset };
 			case 'bottom':
@@ -719,13 +720,18 @@ export class MindmapView extends TextFileView {
 		};
 		const c1 = ctrl(a, fromSide);
 		const c2 = ctrl(b, toSide);
-		return `M ${r1(a.x)} ${r1(a.y)} C ${r1(c1.x)} ${r1(c1.y)} ${r1(c2.x)} ${r1(c2.y)} ${r1(b.x)} ${r1(b.y)}`;
+		const d = `M ${r1(a.x)} ${r1(a.y)} C ${r1(c1.x)} ${r1(c1.y)} ${r1(c2.x)} ${r1(c2.y)} ${r1(b.x)} ${r1(b.y)}`;
+		// Depth >= 2 topics have no CSS border: the edge continues along the topic's
+		// width as part of the same stroke, so there is no seam or thickness step.
+		// Every path keeps the same M C L shape so the `d` transition can interpolate.
+		const endX = child.depth >= 2 && (toSide === 'left' || toSide === 'right') ? (toSide === 'left' ? child.x + child.w : child.x) : b.x;
+		return `${d} L ${r1(endX)} ${r1(b.y)}`;
 	}
 
 	private dotPath(a: Point) {
 		const x = r1(a.x);
 		const y = r1(a.y);
-		return `M ${x} ${y} C ${x} ${y} ${x} ${y} ${x} ${y}`;
+		return `M ${x} ${y} C ${x} ${y} ${x} ${y} ${x} ${y} L ${x} ${y}`;
 	}
 
 	private setPath(path: SVGPathElement, d: string) {
