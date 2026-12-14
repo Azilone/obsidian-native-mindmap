@@ -26,7 +26,7 @@
 
 Most mindmap tools make you choose: a beautiful editor that locks your ideas in a proprietary format, or plain text that you can't see the shape of. **Native Mindmap refuses the trade-off.**
 
-- **Your map *is* a note.** A mindmap is a regular Markdown file: the first `# heading` is the central topic and the nested bullet list is the tree. It stays searchable, linkable, diffable, syncable and future-proof. No database, no lock-in, no export step.
+- **Your map *is* a note.** A mindmap is a regular Markdown file: each `# heading` is a central topic and the nested bullet list under it is its tree. It stays searchable, linkable, diffable, syncable and future-proof. No database, no lock-in, no export step.
 - **Keyboard-first.** `Tab` adds a child, `Enter` adds a sibling, arrows navigate. You can build a whole map without touching the mouse.
 - **Alive.** Topics grow out of their parent, fold back into it, and edges morph smoothly as the layout changes. Animations respect your system's *reduce motion* setting.
 - **Truly native.** Topics render real Obsidian Markdown: `[[wikilinks]]` with hover preview, tags, **bold**, `code`, math. It follows your theme's palette in light and dark mode.
@@ -76,10 +76,33 @@ The note opens as a mindmap wherever Obsidian opens it: file explorer, links, qu
 - **Undo / redo**, plus copy / cut / paste as Markdown lists (paste a list from anywhere to grow a branch instantly).
 - **Fold and unfold** branches, with a count of hidden topics.
 - **Canvas-like navigation**: pan, zoom, pinch, dot grid, floating zoom controls, zoom to fit / selection.
+- **Several central topics** in one note: every `# heading` starts its own tree, placed side by side and draggable.
+- **Floating cards**: standalone notes, images and embeds you can place anywhere on the canvas.
 - **Three layouts**, selectable per map.
 - **Mobile and tablet** friendly.
 - **Configurable**: spacing, topic width, colors, grid, animation speed, scroll behavior, default layout and folder for new maps.
 - Every action is a **command**, so you can bind your own hotkeys.
+
+## Several central topics and floating cards
+
+A note can hold several maps. Each `# heading` is a central topic with its own bullet list; the trees are laid out side by side. Drag a central topic to place it: its position is saved on the heading as a comment, and the command **Auto-arrange trees** (also in the canvas right-click menu) clears it. Use **Add new central topic** to start another tree.
+
+Cards that belong to no tree go under a `## Floating` heading. Each one keeps its position in an HTML comment, so the note stays plain Markdown. Use **Add floating note** or **Add floating image / embed**, or right-click the canvas.
+
+```markdown
+# Project Alpha <!-- mm:pos=0,0 -->
+
+- Ideas
+
+# Reading list <!-- mm:pos=700,-80 -->
+
+- Papers
+
+## Floating
+
+- ![[diagram.png]] <!-- mm:id=f1 pos=320,260 -->
+- Remember to ask about pricing <!-- mm:id=f2 pos=-300,200 -->
+```
 
 ## Layouts
 
@@ -160,7 +183,7 @@ Then enable **Native Mindmap** in *Settings → Community plugins*. The [Hot Rel
 ## Good to know
 
 - Fold state is kept per session and isn't written to the file.
-- Lines in the note that aren't part of the list are kept and written back after the list.
+- Lines in the note that aren't part of a list are kept and written back after the trees. A `## Floating` heading starts the floating cards section.
 - Multi-line list items are joined onto one line.
 
 ## Contributing & maintenance

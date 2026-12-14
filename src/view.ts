@@ -1,26 +1,33 @@
 import {
+	type App,
 	Component,
+	FuzzySuggestModal,
 	HoverPopover,
 	Keymap,
 	MarkdownRenderer,
 	Menu,
 	Platform,
+	type TFile,
 	TextFileView,
 	WorkspaceLeaf,
 	setIcon,
 	setTooltip,
 } from 'obsidian';
 import type MindmapPlugin from './main';
-import { LAYOUTS, layoutTree, normalizeLayout, type LayoutMode, type LayoutOptions, type Placed, type Side, type Size } from './layout';
+import { LAYOUTS, layoutForest, normalizeLayout, type LayoutMode, type LayoutOptions, type Placed, type Side, type Size } from './layout';
 import {
+	type CardSize,
+	type FloatingNode,
 	type MindDoc,
 	type MindNode,
+	cloneFloating,
 	cloneTree,
 	countDescendants,
+	createFloatingNode,
 	createNode,
 	parseDoc,
 	parseFragment,
-	reuseIds,
+	reuseDocIds,
 	serializeDoc,
 	toMarkdownList,
 } from './model';
@@ -40,6 +47,7 @@ interface NodeView {
 	el: HTMLDivElement;
 	content: HTMLDivElement;
 	toggle: HTMLDivElement;
+	sizeBar: HTMLDivElement;
 	renderedText: string | null;
 	renderSeq: number;
 	pendingText: string | null;
@@ -47,7 +55,8 @@ interface NodeView {
 }
 
 interface Snapshot {
-	tree: MindNode;
+	roots: MindNode[];
+	floating: FloatingNode[];
 	selected: string | null;
 }
 
@@ -83,6 +92,11 @@ interface DragState {
 	active: boolean;
 	wasSelected: boolean;
 	pointerType: string;
+	/** Central topics and floating cards move freely; other topics are re-parented by dropping. */
+	kind: 'node' | 'root' | 'floating';
+	/** Where a root or floating card was when the drag began, in world coordinates. */
+	origPos?: Point;
+	snapshot?: Snapshot;
 	ghost?: HTMLElement;
 	offset?: Point;
 	subtree?: Set<string>;
@@ -112,6 +126,35 @@ interface Camera {
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const r1 = (n: number) => Math.round(n * 10) / 10;
 
+class EmbedFileModal extends FuzzySuggestModal<TFile> {
+	private onChoose: (file: TFile) => void;
+	private onDismiss: () => void;
+
+	constructor(app: App, onChoose: (file: TFile) => void, onDismiss: () => void) {
+		super(app);
+		this.onChoose = onChoose;
+		this.onDismiss = onDismiss;
+		this.setPlaceholder('Choose a file to embed');
+	}
+
+	getItems(): TFile[] {
+		return this.app.vault.getFiles();
+	}
+
+	getItemText(file: TFile): string {
+		return file.path;
+	}
+
+	onChooseItem(file: TFile) {
+		this.onChoose(file);
+	}
+
+	onClose() {
+		this.onDismiss();
+		super.onClose();
+	}
+}
+
 interface InternalPlugins {
 	getPluginById?(id: string): { instance?: { openGlobalSearch?(query: string): void } } | null;
 }
@@ -122,6 +165,7 @@ export class MindmapView extends TextFileView {
 
 	private doc: MindDoc | null = null;
 	private nodes = new Map<string, MindNode>();
+	private floatings = new Map<string, FloatingNode>();
 	private parents = new Map<string, MindNode | null>();
 	private views = new Map<string, NodeView>();
 	private edges = new Map<string, SVGPathElement>();
@@ -149,6 +193,7 @@ export class MindmapView extends TextFileView {
 	private relayoutFrame = 0;
 
 	private drag: DragState | null = null;
+	private dragFrame = 0;
 	private pan: PanState | null = null;
 	private pinch: PinchState | null = null;
 	private pointers = new Map<number, Point>();
@@ -189,7 +234,7 @@ export class MindmapView extends TextFileView {
 
 	setViewData(data: string, clear: boolean): void {
 		const doc = parseDoc(data, this.file?.basename ?? 'Mindmap');
-		if (!clear && this.doc) reuseIds(this.doc.root, doc.root);
+		if (!clear && this.doc) reuseDocIds(this.doc, doc);
 		if (clear) this.reset();
 		this.doc = doc;
 		if (clear) this.selectedId = null;
@@ -250,6 +295,7 @@ export class MindmapView extends TextFileView {
 	async onClose() {
 		cancelAnimationFrame(this.camFrame);
 		cancelAnimationFrame(this.relayoutFrame);
+		cancelAnimationFrame(this.dragFrame);
 	}
 
 	onResize() {
@@ -401,25 +447,81 @@ export class MindmapView extends TextFileView {
 		});
 	}
 
-	private reindex(root: MindNode) {
+	private isRootNode(node: MindNode | undefined | null): boolean {
+		return !!node && !!this.doc?.roots.includes(node);
+	}
+
+	private getNodeText(id: string): string | undefined {
+		return this.nodes.get(id)?.text ?? this.floatings.get(id)?.text;
+	}
+
+	private getNodeSize(id: string): CardSize {
+		return this.nodes.get(id)?.size ?? this.floatings.get(id)?.size ?? 'm';
+	}
+
+	async setNodeSize(id: string, size: CardSize) {
+		const target = this.nodes.get(id) ?? this.floatings.get(id);
+		if (!target) return;
+		const next = size === 'm' ? undefined : size;
+		if (target.size === next) return;
+		await this.mutate(() => {
+			if (next) target.size = next;
+			else delete target.size;
+		});
+	}
+
+	/** Whether the card shows media that the S / M / L presets can resize. */
+	private hasMediaContent(id: string, nv: NodeView): boolean {
+		if (nv.content.querySelector('img, video, iframe, .internal-embed, .markdown-embed, .pdf-embed')) return true;
+		// Embeds are rendered asynchronously, so fall back to the source text.
+		return /!\[\[|!\[[^\]]*\]\(/.test(this.getNodeText(id) ?? '');
+	}
+
+	private applySizeState(id: string, nv: NodeView, size: CardSize | undefined) {
+		const active: CardSize = size ?? 'm';
+		const showBar = this.hasMediaContent(id, nv);
+		nv.el.toggleClass('mm-has-media', showBar);
+		nv.el.toggleClass('mm-size-s', active === 's');
+		nv.el.toggleClass('mm-size-m', active === 'm');
+		nv.el.toggleClass('mm-size-l', active === 'l');
+		nv.sizeBar.toggleClass('is-hidden', !showBar);
+		for (const btn of Array.from(nv.sizeBar.children) as HTMLElement[]) {
+			btn.toggleClass('is-active', btn.dataset.size === active);
+		}
+	}
+
+	/** The central topic of the tree a topic belongs to. */
+	private rootOfNode(id: string | null): MindNode | undefined {
+		let cur = id ? this.nodes.get(id) : undefined;
+		while (cur) {
+			const parent = this.parents.get(cur.id);
+			if (!parent) return cur;
+			cur = parent;
+		}
+		return this.doc?.roots[0];
+	}
+
+	private reindex(roots: MindNode[], floating: FloatingNode[]) {
 		this.nodes = new Map();
+		this.floatings = new Map();
 		this.parents = new Map();
 		const walk = (n: MindNode, parent: MindNode | null) => {
 			this.nodes.set(n.id, n);
 			this.parents.set(n.id, parent);
 			n.children.forEach((c) => walk(c, n));
 		};
-		walk(root, null);
+		for (const root of roots) walk(root, null);
+		for (const f of floating) this.floatings.set(f.id, f);
 	}
 
-	private collectVisible(root: MindNode): Visible[] {
+	private collectVisible(roots: MindNode[]): Visible[] {
 		const out: Visible[] = [];
 		const walk = (n: MindNode, depth: number, branch: number) => {
 			out.push({ node: n, depth, branch });
 			if (depth > 0 && n.collapsed) return;
 			n.children.forEach((c, i) => walk(c, depth + 1, depth === 0 ? i : branch));
 		};
-		walk(root, 0, 0);
+		for (const root of roots) walk(root, 0, 0);
 		return out;
 	}
 
@@ -443,10 +545,11 @@ export class MindmapView extends TextFileView {
 
 	private syncViews(created: Set<string>): { list: Visible[]; jobs: Promise<void>[] } {
 		const doc = this.doc!;
-		this.reindex(doc.root);
-		for (const id of this.selection) if (!this.nodes.has(id)) this.selection.delete(id);
-		if (this.anchorId && !this.nodes.has(this.anchorId)) this.anchorId = this.selection.values().next().value ?? null;
-		const list = this.collectVisible(doc.root);
+		this.reindex(doc.roots, doc.floating);
+		const exists = (id: string) => this.nodes.has(id) || this.floatings.has(id);
+		for (const id of this.selection) if (!exists(id)) this.selection.delete(id);
+		if (this.anchorId && !exists(this.anchorId)) this.anchorId = this.selection.values().next().value ?? null;
+		const list = this.collectVisible(doc.roots);
 		const jobs: Promise<void>[] = [];
 		for (const v of list) {
 			const id = v.node.id;
@@ -456,14 +559,31 @@ export class MindmapView extends TextFileView {
 				created.add(id);
 			}
 			const el = nv.el;
+			el.toggleClass('mm-floating', false);
 			el.toggleClass('mm-d0', v.depth === 0);
 			el.toggleClass('mm-d1', v.depth === 1);
 			el.toggleClass('mm-dn', v.depth >= 2);
 			el.toggleClass('is-selected', this.selection.has(id));
 			el.style.setProperty('--mm-branch', this.branchColor(v));
 			this.updateToggle(nv, v);
+			this.applySizeState(id, nv, v.node.size);
 			if (this.editing?.id !== id && nv.renderedText !== v.node.text && nv.pendingText !== v.node.text) {
 				jobs.push(this.renderContent(nv, v.node.text));
+			}
+		}
+		for (const f of doc.floating) {
+			let nv = this.views.get(f.id);
+			if (!nv) {
+				nv = this.createNodeView(f.id);
+				created.add(f.id);
+			}
+			nv.el.removeClass('mm-d0', 'mm-d1', 'mm-dn');
+			nv.el.addClass('mm-floating');
+			nv.el.toggleClass('is-selected', this.selection.has(f.id));
+			nv.toggle.addClass('is-hidden');
+			this.applySizeState(f.id, nv, f.size);
+			if (this.editing?.id !== f.id && nv.renderedText !== f.text && nv.pendingText !== f.text) {
+				jobs.push(this.renderContent(nv, f.text));
 			}
 		}
 		return { list, jobs };
@@ -494,7 +614,26 @@ export class MindmapView extends TextFileView {
 		el.dataset.id = id;
 		const content = el.createDiv({ cls: 'mm-content' });
 		const toggle = el.createDiv({ cls: 'mm-toggle' });
-		const nv: NodeView = { el, content, toggle, renderedText: null, renderSeq: 0, pendingText: null, component: null };
+		const sizeBar = el.createDiv({ cls: ['mm-size-bar', 'is-hidden'] });
+		for (const sz of ['s', 'm', 'l'] as CardSize[]) {
+			const btn = sizeBar.createEl('button', {
+				cls: 'mm-size-btn',
+				text: sz.toUpperCase(),
+				attr: { type: 'button', title: `Size ${sz.toUpperCase()}` },
+			});
+			btn.dataset.size = sz;
+			// Keep the press from starting a node drag or a selection change.
+			btn.addEventListener('pointerdown', (e) => {
+				e.stopPropagation();
+				e.preventDefault();
+			});
+			btn.addEventListener('click', (e) => {
+				e.stopPropagation();
+				e.preventDefault();
+				void this.setNodeSize(id, sz);
+			});
+		}
+		const nv: NodeView = { el, content, toggle, sizeBar, renderedText: null, renderSeq: 0, pendingText: null, component: null };
 
 		content.addEventListener('input', () => {
 			if (this.editing?.id === id) this.scheduleRelayout();
@@ -546,6 +685,8 @@ export class MindmapView extends TextFileView {
 		while (source.firstChild) nv.content.appendChild(source.firstChild);
 		nv.content.toggleClass('is-empty', !text.trim());
 		nv.renderedText = text;
+		const nodeId = nv.el.dataset.id;
+		if (nodeId) this.applySizeState(nodeId, nv, this.getNodeSize(nodeId));
 		// Content finished after the last layout (or an embed loaded late): re-layout if the size changed.
 		const placed = this.layout.get(nv.el.dataset.id ?? '');
 		if (placed && (placed.w !== nv.el.offsetWidth || placed.h !== nv.el.offsetHeight)) this.scheduleRelayout();
@@ -570,7 +711,14 @@ export class MindmapView extends TextFileView {
 			const el = this.views.get(v.node.id)!.el;
 			sizes.set(v.node.id, { w: el.offsetWidth, h: el.offsetHeight });
 		}
-		const layout = layoutTree(this.doc!.root, (id) => sizes.get(id) ?? { w: 0, h: 0 }, this.layoutOptions());
+		const layout = layoutForest(this.doc!.roots, (id) => sizes.get(id) ?? { w: 0, h: 0 }, this.layoutOptions());
+		// A floating card's saved position is its center, so it keeps its place as its size changes.
+		for (const f of this.doc!.floating) {
+			const el = this.views.get(f.id)!.el;
+			const size = { w: el.offsetWidth, h: el.offsetHeight };
+			sizes.set(f.id, size);
+			layout.set(f.id, { x: f.x - size.w / 2, y: f.y, w: size.w, h: size.h, depth: 0, side: 1, branch: -1 });
+		}
 		this.layout = layout;
 		this.contentEl.toggleClass('mm-no-anim', !anim);
 
@@ -593,11 +741,10 @@ export class MindmapView extends TextFileView {
 			const p = layout.get(id)!;
 			nv.el.toggleClass('side-left', p.side === -1);
 			if (anim && created.has(id)) {
-				const o = originOf(id);
-				if (o) {
-					nv.el.style.transform = this.nodeTransform(o.x + o.w / 2 - p.w / 2, o.y, p.h, 0.4);
-					nv.el.addClass('mm-from');
-				}
+				// A new central topic has no parent to grow from, so it appears in place.
+				const o = originOf(id) ?? p;
+				nv.el.style.transform = this.nodeTransform(o.x + o.w / 2 - p.w / 2, o.y, p.h, 0.4);
+				nv.el.addClass('mm-from');
 			}
 			if (v.depth === 0) continue;
 			let path = this.edges.get(id);
@@ -615,6 +762,16 @@ export class MindmapView extends TextFileView {
 			path.style.setProperty('--mm-branch', this.branchColor(v));
 		}
 
+		if (anim) {
+			for (const f of this.doc!.floating) {
+				if (!created.has(f.id)) continue;
+				const p = layout.get(f.id)!;
+				const el = this.views.get(f.id)!.el;
+				el.style.transform = this.nodeTransform(p.x, p.y, p.h, 0.4);
+				el.addClass('mm-from');
+			}
+		}
+
 		// 2. Commit start state, then move everything to its target.
 		void this.worldEl.offsetWidth;
 		for (const id of created) this.views.get(id)?.el.removeClass('mm-entering', 'mm-from');
@@ -628,6 +785,10 @@ export class MindmapView extends TextFileView {
 			if (v.depth === 0) continue;
 			const path = this.edges.get(id)!;
 			this.setPath(path, this.edgePath(layout.get(p.edgeFrom ?? this.parents.get(id)!.id)!, p));
+		}
+		for (const f of this.doc!.floating) {
+			const p = layout.get(f.id)!;
+			this.views.get(f.id)!.el.style.transform = this.nodeTransform(p.x, p.y, p.h, 1);
 		}
 
 		// 3. Animate removed elements back into their closest visible ancestor.
@@ -874,7 +1035,7 @@ export class MindmapView extends TextFileView {
 		const out: MindNode[] = [];
 		for (const id of this.selection) {
 			const node = this.nodes.get(id);
-			if (!node || (!includeRoot && node === this.doc?.root)) continue;
+			if (!node || (!includeRoot && this.isRootNode(node))) continue;
 			let p = this.parents.get(id);
 			let nested = false;
 			while (p) {
@@ -890,7 +1051,7 @@ export class MindmapView extends TextFileView {
 			order.set(n.id, i++);
 			n.children.forEach(walk);
 		};
-		if (this.doc) walk(this.doc.root);
+		if (this.doc) for (const root of this.doc.roots) walk(root);
 		return out.sort((a, b) => order.get(a.id)! - order.get(b.id)!);
 	}
 
@@ -925,9 +1086,10 @@ export class MindmapView extends TextFileView {
 		} else {
 			if (p.depth === 0) return;
 			const up = dir === 'up';
+			const tree = this.rootOfNode(id);
 			let best = Infinity;
 			for (const [cid, c] of this.layout) {
-				if (cid === id || c.side !== p.side || c.depth === 0) continue;
+				if (cid === id || c.side !== p.side || c.depth === 0 || this.rootOfNode(cid) !== tree) continue;
 				const dy = up ? p.y - c.y : c.y - p.y;
 				if (dy <= 1) continue;
 				// Same depth wins; otherwise fall back to the closest node in that direction.
@@ -948,7 +1110,7 @@ export class MindmapView extends TextFileView {
 		let best = Infinity;
 		let target: string | undefined;
 		for (const [cid, c] of this.layout) {
-			if (cid === id) continue;
+			if (cid === id || this.floatings.has(cid)) continue;
 			const dx = c.x + c.w / 2 - cx;
 			const dy = c.y - p.y;
 			const along = dx * ux + dy * uy;
@@ -978,16 +1140,16 @@ export class MindmapView extends TextFileView {
 	async startEdit(id: string, mode: 'end' | 'select' | { replace: string }, newSnapshot?: Snapshot) {
 		if (this.editing && this.editing.id !== id) this.commitEdit();
 		await this.renderChain;
-		const node = this.nodes.get(id);
+		const original = this.getNodeText(id);
 		const nv = this.views.get(id);
 		const queued = this.editQueue;
 		const commit = this.editQueueCommit;
 		this.editQueue = null;
 		this.editQueueCommit = false;
-		if (!node || !nv || this.editing) return;
+		if (original === undefined || !nv || this.editing) return;
 		if (newSnapshot && queued) mode = { replace: queued };
 		this.select(id);
-		this.editing = { id, original: node.text, snapshot: newSnapshot ?? this.snapshot(), isNew: !!newSnapshot };
+		this.editing = { id, original, snapshot: newSnapshot ?? this.snapshot(), isNew: !!newSnapshot };
 
 		nv.renderSeq++; // drop any in-flight Markdown render
 		nv.pendingText = null;
@@ -995,7 +1157,7 @@ export class MindmapView extends TextFileView {
 		const c = nv.content;
 		c.empty();
 		c.removeClass('is-empty');
-		c.textContent = typeof mode === 'object' ? mode.replace : node.text;
+		c.textContent = typeof mode === 'object' ? mode.replace : original;
 		c.contentEditable = 'plaintext-only';
 		if (c.contentEditable !== 'plaintext-only') c.contentEditable = 'true';
 		c.focus({ preventScroll: true });
@@ -1025,16 +1187,19 @@ export class MindmapView extends TextFileView {
 		this.editing = null;
 		const nv = this.views.get(ed.id);
 		const node = this.nodes.get(ed.id);
-		if (!nv || !node) return false;
+		const floating = this.floatings.get(ed.id);
+		if (!nv || (!node && !floating)) return false;
 		const text = (nv.content.textContent ?? '').replace(/\s+/g, ' ').trim();
 		this.endEditing(nv);
 		if (ed.isNew && !text) {
-			this.discardNew(node);
+			if (node) this.discardNew(node);
+			else this.discardNewFloating(floating!);
 			return false;
 		}
-		const isRoot = node === this.doc?.root;
+		const isRoot = this.isRootNode(node);
 		if ((text || !isRoot) && (text !== ed.original || ed.isNew)) {
-			node.text = text;
+			if (node) node.text = text;
+			else floating!.text = text;
 			this.pushUndo(ed.snapshot);
 			this.requestSave();
 		}
@@ -1048,9 +1213,17 @@ export class MindmapView extends TextFileView {
 		this.editing = null;
 		const nv = this.views.get(ed.id);
 		const node = this.nodes.get(ed.id);
+		const floating = this.floatings.get(ed.id);
 		if (nv) this.endEditing(nv);
 		if (ed.isNew && node) this.discardNew(node);
+		else if (ed.isNew && floating) this.discardNewFloating(floating);
 		else void this.render(true);
+	}
+
+	private discardNewFloating(floating: FloatingNode) {
+		this.doc?.floating.remove(floating);
+		this.selectedId = null;
+		void this.render(true);
 	}
 
 	private discardNew(node: MindNode) {
@@ -1058,6 +1231,10 @@ export class MindmapView extends TextFileView {
 		if (parent) {
 			parent.children.remove(node);
 			this.selectedId = parent.id;
+		} else if (this.doc && this.doc.roots.length > 1) {
+			const idx = this.doc.roots.indexOf(node);
+			this.doc.roots.splice(idx, 1);
+			this.selectedId = (this.doc.roots[idx] ?? this.doc.roots[idx - 1]).id;
 		}
 		void this.render(true);
 	}
@@ -1084,14 +1261,19 @@ export class MindmapView extends TextFileView {
 
 	editRootOnOpen() {
 		void this.renderChain.then(() => {
-			if (this.doc) void this.startEdit(this.doc.root.id, 'select');
+			const first = this.doc?.roots[0];
+			if (first) void this.startEdit(first.id, 'select');
 		});
 	}
 
 	// ─── Tree operations ───────────────────────────────────────────────────────
 
 	private snapshot(): Snapshot {
-		return { tree: cloneTree(this.doc!.root), selected: this.selectedId };
+		return {
+			roots: this.doc!.roots.map(cloneTree),
+			floating: cloneFloating(this.doc!.floating),
+			selected: this.selectedId,
+		};
 	}
 
 	private pushUndo(s: Snapshot) {
@@ -1150,9 +1332,97 @@ export class MindmapView extends TextFileView {
 		}
 	}
 
+	async addCentralTopic(worldPos?: Point) {
+		this.editQueue ??= '';
+		try {
+			await this.settle();
+			if (!this.doc) return;
+			const snap = this.snapshot();
+			const root = createNode('', worldPos);
+			this.doc.roots.push(root);
+			this.selectedId = root.id;
+			await this.render(true);
+			this.ensureVisible(root.id);
+			await this.startEdit(root.id, 'end', snap);
+		} finally {
+			this.editQueue = null;
+			this.editQueueCommit = false;
+		}
+	}
+
+	/** Forget dragged positions so the central topics are packed side by side again. */
+	async resetTreePositions() {
+		await this.mutate(() => {
+			let changed = false;
+			for (const root of this.doc!.roots) {
+				if (!root.pos) continue;
+				delete root.pos;
+				changed = true;
+			}
+			return changed ? undefined : false;
+		});
+	}
+
+	async addFloatingNote(worldPos?: Point, initialText = '') {
+		this.editQueue ??= '';
+		try {
+			await this.settle();
+			if (!this.doc) return;
+			const pos = worldPos ?? this.viewportCenter();
+			const snap = this.snapshot();
+			const card = createFloatingNode(initialText, pos.x, pos.y);
+			this.doc.floating.push(card);
+			this.selectedId = card.id;
+			await this.render(true);
+			this.ensureVisible(card.id);
+			if (initialText) {
+				this.pushUndo(snap);
+				this.requestSave();
+			} else {
+				await this.startEdit(card.id, 'end', snap);
+			}
+		} finally {
+			this.editQueue = null;
+			this.editQueueCommit = false;
+		}
+	}
+
+	async addFloatingEmbed(worldPos?: Point) {
+		await this.settle();
+		const pos = worldPos ?? this.viewportCenter();
+		new EmbedFileModal(
+			this.app,
+			(file) => void this.addFloatingNote(pos, `![[${file.path}]]`),
+			() => this.focusViewport(),
+		).open();
+	}
+
+	private viewportCenter(): Point {
+		return this.toWorld({ x: this.viewportEl.clientWidth / 2, y: this.viewportEl.clientHeight / 2 });
+	}
+
 	async deleteNode(id: string) {
+		const card = this.floatings.get(id);
+		if (card) {
+			await this.mutate(() => {
+				this.doc!.floating.remove(card);
+				this.selectedId = null;
+			});
+			return;
+		}
 		const node = this.nodes.get(id);
 		const parent = this.parents.get(id);
+		if (node && !parent) {
+			const roots = this.doc!.roots;
+			if (roots.length <= 1) return;
+			const idx = roots.indexOf(node);
+			const next = roots[idx + 1] ?? roots[idx - 1];
+			await this.mutate(() => {
+				roots.splice(idx, 1);
+				this.selectedId = next.id;
+			});
+			return;
+		}
 		if (!node || !parent) return;
 		const idx = parent.children.indexOf(node);
 		const next = parent.children[idx + 1] ?? parent.children[idx - 1] ?? parent;
@@ -1162,14 +1432,26 @@ export class MindmapView extends TextFileView {
 		});
 	}
 
-	/** Delete every selected branch at once (one undo step). */
+	/** Delete every selected branch, floating card and extra central topic at once (one undo step). */
 	async deleteSelection() {
+		const doc = this.doc;
+		if (!doc) return;
 		const branches = this.selectedBranches();
-		if (branches.length <= 1) return branches[0] && this.deleteNode(branches[0].id);
-		const parent = this.parents.get(branches[0].id);
+		const cards = [...this.selection].map((id) => this.floatings.get(id)).filter((f): f is FloatingNode => !!f);
+		let roots = doc.roots.filter((r) => this.selection.has(r.id));
+		// A note always keeps one central topic.
+		if (roots.length === doc.roots.length) roots = roots.slice(1);
+		if (branches.length + cards.length + roots.length === 0) return;
+		if (branches.length + cards.length + roots.length === 1) {
+			return this.deleteNode((branches[0] ?? cards[0] ?? roots[0]).id);
+		}
+		const parent = branches[0] ? this.parents.get(branches[0].id) : null;
+		const remaining = doc.roots.find((r) => !roots.includes(r));
 		await this.mutate(() => {
 			for (const n of branches) this.parents.get(n.id)?.children.remove(n);
-			this.selectedId = parent && this.nodes.has(parent.id) ? parent.id : null;
+			for (const f of cards) doc.floating.remove(f);
+			for (const r of roots) doc.roots.remove(r);
+			this.selectedId = parent && this.nodes.has(parent.id) ? parent.id : (remaining?.id ?? null);
 		});
 	}
 
@@ -1222,7 +1504,7 @@ export class MindmapView extends TextFileView {
 
 	toggleCollapse(id: string) {
 		const node = this.nodes.get(id);
-		if (!node || node === this.doc?.root || !node.children.length) return;
+		if (!node || this.isRootNode(node) || !node.children.length) return;
 		node.collapsed = !node.collapsed;
 		void this.render(true).then(() => this.ensureVisible(id));
 	}
@@ -1233,11 +1515,11 @@ export class MindmapView extends TextFileView {
 			if (depth > 0) n.collapsed = collapsed && n.children.length > 0;
 			n.children.forEach((c) => walk(c, depth + 1));
 		};
-		walk(this.doc.root, 0);
+		for (const root of this.doc.roots) walk(root, 0);
 		if (collapsed && this.selectedId) {
 			// Keep the selection on a topic that stays visible.
 			let cur = this.nodes.get(this.selectedId);
-			while (cur && this.parents.get(cur.id) && this.parents.get(cur.id) !== this.doc.root) cur = this.parents.get(cur.id)!;
+			while (cur && this.parents.get(cur.id) && !this.isRootNode(this.parents.get(cur.id))) cur = this.parents.get(cur.id)!;
 			if (cur) this.selectedId = cur.id;
 		}
 		void this.render(true).then(() => this.fit());
@@ -1267,7 +1549,8 @@ export class MindmapView extends TextFileView {
 
 	private restore(s: Snapshot) {
 		if (!this.doc) return;
-		this.doc.root = cloneTree(s.tree);
+		this.doc.roots = s.roots.map(cloneTree);
+		this.doc.floating = cloneFloating(s.floating);
 		this.selectedId = s.selected;
 		this.requestSave();
 		void this.render(true).then(() => this.selectedId && this.ensureVisible(this.selectedId));
@@ -1319,7 +1602,7 @@ export class MindmapView extends TextFileView {
 		const mod = Platform.isMacOS ? e.metaKey : e.ctrlKey;
 		const key = e.key;
 		const sel = this.selectedId ? this.nodes.get(this.selectedId) : undefined;
-		const isRoot = sel === this.doc.root;
+		const isRoot = this.isRootNode(sel);
 		const run = (fn: () => unknown) => {
 			e.preventDefault();
 			e.stopPropagation();
@@ -1338,7 +1621,7 @@ export class MindmapView extends TextFileView {
 					for (const id of this.selection) this.toggleCollapse(id);
 				});
 			}
-			if (k === 'a') return run(() => this.setSelection(this.layout.keys(), this.selectedId ?? this.doc!.root.id));
+			if (k === 'a') return run(() => this.setSelection(this.layout.keys(), this.selectedId ?? this.doc!.roots[0]?.id ?? null));
 			return;
 		}
 		if (e.altKey) {
@@ -1362,7 +1645,7 @@ export class MindmapView extends TextFileView {
 				e.stopPropagation();
 				return;
 			case 'F2':
-				return run(() => sel && this.startEdit(sel.id, 'end'));
+				return run(() => this.selectedId && this.startEdit(this.selectedId, 'end'));
 			case 'Backspace':
 			case 'Delete':
 				return run(() => this.deleteSelection());
@@ -1370,7 +1653,10 @@ export class MindmapView extends TextFileView {
 			case 'ArrowDown':
 			case 'ArrowLeft':
 			case 'ArrowRight':
-				if (!sel) return run(() => this.select(this.doc!.root.id));
+				if (!sel) {
+					const first = this.doc!.roots[0];
+					if (first) return run(() => this.select(first.id));
+				}
 				break;
 		}
 		switch (key) {
@@ -1383,10 +1669,13 @@ export class MindmapView extends TextFileView {
 			case 'ArrowRight':
 				return run(() => this.navigate('right'));
 			case 'Escape':
-				if (sel) run(() => this.deselect());
+				if (this.selectedId) run(() => this.deselect());
 				return;
-			case 'Home':
-				return run(() => this.select(this.doc!.root.id));
+			case 'Home': {
+				const root = this.rootOfNode(this.selectedId);
+				if (root) return run(() => this.select(root.id));
+				return;
+			}
 			case '?':
 				return run(() => new ShortcutsModal(this.app).open());
 		}
@@ -1420,7 +1709,7 @@ export class MindmapView extends TextFileView {
 		const target = e.target as HTMLElement;
 		if (this.editing && target.closest('.is-editing')) return;
 		if (this.editing) this.commitEdit();
-		if (target.closest('.mm-toggle')) return;
+		if (target.closest('.mm-toggle') || target.closest('.mm-size-bar')) return;
 		if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
 		// Links stay clickable: only capture the pointer once a drag really starts.
 		const onLink = !!target.closest('a');
@@ -1436,7 +1725,7 @@ export class MindmapView extends TextFileView {
 		const id = nodeEl && !nodeEl.hasClass('mm-exiting') ? nodeEl.dataset.id : undefined;
 		const panning = e.button === 1 || !!this.space || e.pointerType === 'touch';
 		if (this.space) this.space.used = true;
-		if (id && e.button === 0 && !this.space && this.nodes.has(id)) {
+		if (id && e.button === 0 && !this.space && (this.nodes.has(id) || this.floatings.has(id))) {
 			if (e.shiftKey || e.metaKey) {
 				// Shift-click adds or removes a topic from the selection.
 				const next = new Set(this.selection);
@@ -1449,7 +1738,12 @@ export class MindmapView extends TextFileView {
 			// Keep a multi-selection when grabbing one of its topics, so they move together.
 			if (this.selection.has(id) && this.selection.size > 1) this.anchorId = id;
 			else this.select(id, false);
-			this.drag = { id, pointerId: e.pointerId, start: pt, active: false, wasSelected, pointerType: e.pointerType, target: null };
+			const kind: DragState['kind'] = this.floatings.has(id)
+				? 'floating'
+				: this.isRootNode(this.nodes.get(id))
+					? 'root'
+					: 'node';
+			this.drag = { id, pointerId: e.pointerId, start: pt, active: false, wasSelected, pointerType: e.pointerType, kind, target: null };
 		} else if (panning) {
 			this.pan = { pointerId: e.pointerId, start: pt, cam: { ...this.cam }, moved: false };
 		} else {
@@ -1463,7 +1757,7 @@ export class MindmapView extends TextFileView {
 	private startPinch() {
 		if (this.drag?.active) {
 			this.drag.target = null;
-			this.finishDrag(this.drag);
+			this.finishDrag(this.drag, true);
 		}
 		this.drag = null;
 		this.pan = null;
@@ -1538,7 +1832,7 @@ export class MindmapView extends TextFileView {
 			if (this.editing) return;
 			if (!this.viewportEl.hasPointerCapture(d.pointerId)) this.viewportEl.setPointerCapture(d.pointerId);
 			if (!this.beginDrag(d)) {
-				// Dragging the central topic pans the canvas instead.
+				// Nothing to drag (the topic vanished): pan the canvas instead.
 				this.drag = null;
 				this.pan = { pointerId: e.pointerId, start: d.start, cam: { ...this.cam }, moved: true };
 				this.viewportEl.addClass('is-panning');
@@ -1574,7 +1868,7 @@ export class MindmapView extends TextFileView {
 		this.drag = null;
 		if (d.active) {
 			if (e.type === 'pointercancel') d.target = null;
-			this.finishDrag(d);
+			this.finishDrag(d, e.type === 'pointercancel');
 			return;
 		}
 		// Tap / click on a topic.
@@ -1594,7 +1888,19 @@ export class MindmapView extends TextFileView {
 		const node = this.nodes.get(d.id);
 		const nv = this.views.get(d.id);
 		const p = this.layout.get(d.id);
-		if (!node || !nv || !p || !this.parents.get(d.id)) return false;
+		if (!nv || !p) return false;
+		if (d.kind !== 'node') {
+			const card = this.floatings.get(d.id);
+			if (!node && !card) return false;
+			d.active = true;
+			d.origPos = card ? { x: card.x, y: card.y } : { x: p.x + p.w / 2, y: p.y };
+			d.snapshot = this.snapshot();
+			this.viewportEl.addClass('is-dragging');
+			// The card follows the pointer, not the 280ms transform transition.
+			nv.el.addClass('mm-entering');
+			return true;
+		}
+		if (!node || !this.parents.get(d.id)) return false;
 		d.active = true;
 		d.subtree = new Set();
 		const walk = (n: MindNode) => {
@@ -1623,6 +1929,37 @@ export class MindmapView extends TextFileView {
 	}
 
 	private updateDrag(d: DragState, pt: Point) {
+		if (d.kind !== 'node') {
+			const w0 = this.toWorld(d.start);
+			const w1 = this.toWorld(pt);
+			const x = Math.round(d.origPos!.x + (w1.x - w0.x));
+			const y = Math.round(d.origPos!.y + (w1.y - w0.y));
+			const card = this.floatings.get(d.id);
+			if (card) {
+				// A floating card touches nothing else, so move just its element.
+				card.x = x;
+				card.y = y;
+				const p = this.layout.get(card.id);
+				const nv = this.views.get(card.id);
+				if (p && nv) {
+					p.x = x - p.w / 2;
+					p.y = y;
+					nv.el.style.transform = this.nodeTransform(p.x, p.y, p.h, 1);
+				}
+				return;
+			}
+			const root = this.nodes.get(d.id);
+			if (!root) return;
+			root.pos = { x, y };
+			// Moving a tree re-lays out the forest; at most one pass per frame.
+			if (!this.dragFrame) {
+				this.dragFrame = window.requestAnimationFrame(() => {
+					this.dragFrame = 0;
+					void this.render(false);
+				});
+			}
+			return;
+		}
 		const w = this.toWorld(pt);
 		d.ghost!.style.transform = `translate(${r1(w.x - d.offset!.x)}px, ${r1(w.y - d.offset!.y)}px) scale(1.04)`;
 		const t = this.findDropTarget(w, d.subtree!);
@@ -1640,7 +1977,7 @@ export class MindmapView extends TextFileView {
 		let best: DropTarget | null = null;
 		let bestDist = Infinity;
 		for (const [id, p] of this.layout) {
-			if (exclude.has(id)) continue;
+			if (exclude.has(id) || this.floatings.has(id)) continue;
 			const top = p.y - p.h / 2;
 			const bottom = p.y + p.h / 2;
 			if (w.x >= p.x - 6 && w.x <= p.x + p.w + 6 && w.y >= top - 6 && w.y <= bottom + 6) {
@@ -1664,7 +2001,23 @@ export class MindmapView extends TextFileView {
 		return best;
 	}
 
-	private finishDrag(d: DragState) {
+	private finishDrag(d: DragState, cancelled = false) {
+		if (d.kind !== 'node') {
+			this.viewportEl.removeClass('is-dragging');
+			window.cancelAnimationFrame(this.dragFrame);
+			this.dragFrame = 0;
+			this.views.get(d.id)?.el.removeClass('mm-entering');
+			if (cancelled && d.snapshot && this.doc) {
+				// Interrupted drag: put everything back and leave the file untouched.
+				this.doc.roots = d.snapshot.roots.map(cloneTree);
+				this.doc.floating = cloneFloating(d.snapshot.floating);
+			} else if (d.snapshot) {
+				this.pushUndo(d.snapshot);
+				this.requestSave();
+			}
+			void this.render(false);
+			return;
+		}
 		this.clearDropIndicator(d);
 		this.viewportEl.removeClass('is-dragging');
 		for (const id of d.subtree ?? []) {
@@ -1726,13 +2079,42 @@ export class MindmapView extends TextFileView {
 		const target = e.target as HTMLElement;
 		if (this.editing && target.closest('.is-editing')) return;
 		e.preventDefault();
+		const worldPt = this.toWorld(this.toViewport(e));
 		const id = (target.closest('.mm-node') as HTMLElement | null)?.dataset.id;
 		const node = id ? this.nodes.get(id) : undefined;
 		const menu = new Menu();
 
-		if (id && node) {
+		const addSizeMenuItems = (targetId: string) => {
+			const nv = this.views.get(targetId);
+			if (!nv || !this.hasMediaContent(targetId, nv)) return;
+			const current = this.getNodeSize(targetId);
+			menu.addSeparator();
+			for (const [sz, title] of [
+				['s', 'Size: Small (S)'],
+				['m', 'Size: Medium (M)'],
+				['l', 'Size: Large (L)'],
+			] as [CardSize, string][]) {
+				menu.addItem((i) =>
+					i
+						.setTitle(title)
+						.setIcon(current === sz ? 'check' : 'image')
+						.onClick(() => this.setNodeSize(targetId, sz)),
+				);
+			}
+		};
+
+		if (id && this.floatings.has(id)) {
 			this.select(id, false);
-			const isRoot = node === this.doc?.root;
+			menu.addItem((i) => i.setTitle('Edit').setIcon('pencil').onClick(() => this.startEdit(id, 'select')));
+			addSizeMenuItems(id);
+			menu.addSeparator();
+			menu.addItem((i) =>
+				i.setTitle('Delete floating card').setIcon('trash-2').setWarning(true).onClick(() => this.deleteNode(id)),
+			);
+		} else if (id && node) {
+			this.select(id, false);
+			const isRoot = this.isRootNode(node);
+			const canDelete = !isRoot || this.doc!.roots.length > 1;
 			menu.addItem((i) => i.setTitle('Add child').setIcon('corner-down-right').onClick(() => this.addTopic(id)));
 			if (!isRoot) {
 				menu.addItem((i) => i.setTitle('Add sibling').setIcon('plus').onClick(() => this.addSibling(id)));
@@ -1746,17 +2128,31 @@ export class MindmapView extends TextFileView {
 						.onClick(() => this.toggleCollapse(id)),
 				);
 			}
+			addSizeMenuItems(id);
 			menu.addSeparator();
 			menu.addItem((i) => i.setTitle('Copy as Markdown').setIcon('copy').onClick(() => this.copy(id)));
 			if (!isRoot) menu.addItem((i) => i.setTitle('Cut').setIcon('scissors').onClick(() => this.cut(id)));
 			menu.addItem((i) => i.setTitle('Paste as children').setIcon('clipboard-paste').onClick(() => this.paste()));
-			if (!isRoot) {
+			if (canDelete) {
 				menu.addSeparator();
 				menu.addItem((i) =>
-					i.setTitle('Delete').setIcon('trash-2').setWarning(true).onClick(() => this.deleteNode(id)),
+					i
+						.setTitle(isRoot ? 'Delete central topic' : 'Delete')
+						.setIcon('trash-2')
+						.setWarning(true)
+						.onClick(() => this.deleteNode(id)),
 				);
 			}
 		} else {
+			menu.addItem((i) => i.setTitle('New central topic').setIcon('plus-circle').onClick(() => this.addCentralTopic(worldPt)));
+			menu.addItem((i) => i.setTitle('Add floating note').setIcon('sticky-note').onClick(() => this.addFloatingNote(worldPt)));
+			menu.addItem((i) =>
+				i.setTitle('Add floating image / embed').setIcon('image').onClick(() => this.addFloatingEmbed(worldPt)),
+			);
+			if (this.doc?.roots.some((r) => r.pos)) {
+				menu.addItem((i) => i.setTitle('Auto-arrange trees').setIcon('layout-grid').onClick(() => this.resetTreePositions()));
+			}
+			menu.addSeparator();
 			menu.addItem((i) => i.setTitle('Zoom to fit').setIcon('maximize').onClick(() => this.fit()));
 			menu.addItem((i) => i.setTitle('Expand all').setIcon('chevrons-up-down').onClick(() => this.expandAll()));
 			menu.addItem((i) => i.setTitle('Collapse all').setIcon('chevrons-down-up').onClick(() => this.collapseAll()));
