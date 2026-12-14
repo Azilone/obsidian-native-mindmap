@@ -124,6 +124,20 @@ export class Component {
 
 export class WorkspaceLeaf {}
 export class HoverPopover {}
+/** Minimal stand-in: runs registered key handlers from document keydown, like the app's keymap. */
+export class Scope {
+	constructor(_parent?: any) {}
+	register(mods: string[], key: string, cb: (e: KeyboardEvent) => unknown) {
+		const handler = (e: KeyboardEvent) => {
+			const mod = e.metaKey || e.ctrlKey;
+			if (mods.includes('Mod') !== mod || mods.includes('Shift') !== e.shiftKey || e.altKey) return;
+			if (e.key.toLowerCase() !== key.toLowerCase()) return;
+			if (cb(e) === false) e.preventDefault();
+		};
+		document.addEventListener('keydown', handler);
+		return handler;
+	}
+}
 export class TFile {}
 export class TFolder {}
 
