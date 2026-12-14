@@ -317,6 +317,7 @@ export default class MindmapPlugin extends Plugin {
 		viewCommand('add-child', 'Add child topic', (v) => v.selected && v.addTopic(v.selected));
 		viewCommand('add-sibling', 'Add sibling topic', (v) => v.selected && v.addSibling(v.selected));
 		viewCommand('edit-topic', 'Edit selected topic', (v) => v.selected && v.startEdit(v.selected, 'select'));
+		viewCommand('open-youtube', 'Open YouTube video in selected topic', (v) => v.selected && v.openYouTube(v.selected));
 		viewCommand('toggle-fold', 'Fold / unfold selected topic', (v) => v.selected && v.toggleCollapse(v.selected));
 		viewCommand('undo', 'Undo', (v) => v.undo());
 		viewCommand('redo', 'Redo', (v) => v.redo());

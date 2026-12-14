@@ -109,6 +109,47 @@ interface Camera {
 	k: number;
 }
 
+interface YouTubeInfo {
+	id: string;
+	url: string;
+}
+
+const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const URL_IN_TEXT_RE = /https?:\/\/[^\s<>"')\]]+/gi;
+
+function parseYouTubeUrl(rawUrl: string): YouTubeInfo | null {
+	const cleaned = rawUrl.trim().replace(/[.,!?;:]+$/, '');
+	let parsed: URL;
+	try {
+		parsed = new URL(cleaned);
+	} catch {
+		return null;
+	}
+	const host = parsed.hostname.replace(/^www\./i, '').toLowerCase();
+	let id: string | null = null;
+	if (host === 'youtu.be') {
+		id = parsed.pathname.split('/').filter(Boolean)[0] ?? null;
+	} else if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com' || host === 'youtube-nocookie.com') {
+		const parts = parsed.pathname.split('/').filter(Boolean);
+		if (parts[0] === 'watch') id = parsed.searchParams.get('v');
+		else if (parts[0] === 'shorts' || parts[0] === 'embed' || parts[0] === 'live' || parts[0] === 'v') {
+			id = parts[1] ?? null;
+		}
+	}
+	if (!id || !YOUTUBE_ID_RE.test(id)) return null;
+	return { id, url: cleaned };
+}
+
+function findYouTubeInText(text: string): YouTubeInfo | null {
+	URL_IN_TEXT_RE.lastIndex = 0;
+	let match: RegExpExecArray | null;
+	while ((match = URL_IN_TEXT_RE.exec(text))) {
+		const info = parseYouTubeUrl(match[0]);
+		if (info) return info;
+	}
+	return null;
+}
+
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const r1 = (n: number) => Math.round(n * 10) / 10;
 
@@ -545,10 +586,41 @@ export class MindmapView extends TextFileView {
 		const source = tmp.childElementCount === 1 && first?.tagName === 'P' ? first : tmp;
 		while (source.firstChild) nv.content.appendChild(source.firstChild);
 		nv.content.toggleClass('is-empty', !text.trim());
+		this.renderYouTubePreview(nv, text);
 		nv.renderedText = text;
 		// Content finished after the last layout (or an embed loaded late): re-layout if the size changed.
 		const placed = this.layout.get(nv.el.dataset.id ?? '');
 		if (placed && (placed.w !== nv.el.offsetWidth || placed.h !== nv.el.offsetHeight)) this.scheduleRelayout();
+	}
+
+	private renderYouTubePreview(nv: NodeView, text: string) {
+		const yt = findYouTubeInText(text);
+		if (!yt) return;
+		const card = createDiv({ cls: 'mm-yt-card' });
+		card.dataset.youtubeUrl = yt.url;
+		card.dataset.youtubeId = yt.id;
+		const thumbWrap = card.createDiv({ cls: 'mm-yt-thumb-wrap' });
+		const img = thumbWrap.createEl('img', {
+			cls: 'mm-yt-thumb',
+			attr: {
+				src: `https://i.ytimg.com/vi/${yt.id}/hqdefault.jpg`,
+				alt: 'YouTube video thumbnail',
+				loading: 'lazy',
+				draggable: 'false',
+			},
+		});
+		img.addEventListener('load', () => this.scheduleRelayout());
+		img.addEventListener('error', () => {
+			if (!img.dataset.fallback) {
+				img.dataset.fallback = '1';
+				img.src = `https://i.ytimg.com/vi/${yt.id}/mqdefault.jpg`;
+			}
+		});
+		const play = thumbWrap.createDiv({ cls: 'mm-yt-play' });
+		setIcon(play, 'play');
+		const badge = thumbWrap.createDiv({ cls: 'mm-yt-badge', text: 'YouTube' });
+		badge.setAttribute('aria-hidden', 'true');
+		nv.content.prepend(card);
 	}
 
 	private updateToggle(nv: NodeView, v: Visible) {
@@ -1338,6 +1410,7 @@ export class MindmapView extends TextFileView {
 					for (const id of this.selection) this.toggleCollapse(id);
 				});
 			}
+			if (key === 'Enter' && sel) return run(() => this.openYouTube(sel.id));
 			if (k === 'a') return run(() => this.setSelection(this.layout.keys(), this.selectedId ?? this.doc!.root.id));
 			return;
 		}
@@ -1582,12 +1655,21 @@ export class MindmapView extends TextFileView {
 		const now = Date.now();
 		if (this.lastTap.id === d.id && now - this.lastTap.time < 350) {
 			this.lastTap = { id: '', time: 0 };
-			void this.startEdit(d.id, 'select');
+			if (!this.openYouTube(d.id)) void this.startEdit(d.id, 'select');
 			return;
 		}
 		this.lastTap = { id: d.id, time: now };
 		if (d.pointerType !== 'mouse' && d.wasSelected) void this.startEdit(d.id, 'end');
 		else this.ensureVisible(d.id);
+	}
+
+	/** Opens the first YouTube link of a topic in the browser; false when it has none. */
+	openYouTube(id: string): boolean {
+		const node = this.nodes.get(id);
+		const yt = node ? findYouTubeInText(node.text) : null;
+		if (!yt) return false;
+		window.open(yt.url, '_blank', 'noopener,noreferrer');
+		return true;
 	}
 
 	private beginDrag(d: DragState): boolean {
@@ -1738,6 +1820,9 @@ export class MindmapView extends TextFileView {
 				menu.addItem((i) => i.setTitle('Add sibling').setIcon('plus').onClick(() => this.addSibling(id)));
 			}
 			menu.addItem((i) => i.setTitle('Edit').setIcon('pencil').onClick(() => this.startEdit(id, 'select')));
+			if (node && findYouTubeInText(node.text)) {
+				menu.addItem((i) => i.setTitle('Open YouTube video').setIcon('play').onClick(() => this.openYouTube(id)));
+			}
 			if (!isRoot && node.children.length) {
 				menu.addItem((i) =>
 					i
