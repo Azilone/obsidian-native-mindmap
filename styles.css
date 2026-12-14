@@ -261,6 +261,107 @@
 	border-radius: var(--radius-s);
 }
 
+/* ─── Compact previews for embedded notes, PDFs and HTML files ─── */
+.mm-content .markdown-embed,
+.mm-content .pdf-embed,
+.mm-content .pdf-viewer,
+.mm-content iframe {
+	display: block;
+	width: 300px;
+	max-width: 100%;
+	height: 180px;
+	max-height: 180px;
+}
+
+.mm-content .markdown-embed {
+	overflow: hidden;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
+	background: var(--background-primary);
+}
+
+.mm-content .markdown-embed .markdown-embed-content,
+.mm-content .markdown-embed .markdown-preview-view,
+.mm-content .markdown-embed .markdown-preview-sizer {
+	max-height: 180px;
+	overflow-y: auto;
+}
+
+.mm-content .markdown-embed .markdown-embed-title {
+	position: sticky;
+	top: 0;
+	z-index: 2;
+	padding: 4px 8px;
+	border-bottom: 1px solid var(--background-modifier-border);
+	background: var(--background-primary);
+}
+
+.mm-content .mm-html-embed-host {
+	display: block;
+	width: 300px;
+	max-width: 100%;
+}
+
+.mm-html-embed {
+	width: 300px;
+	max-width: 100%;
+	overflow: hidden;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
+	background: var(--background-primary);
+	cursor: pointer;
+}
+
+.mm-html-embed-title {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	padding: 4px 8px;
+	border-bottom: 1px solid var(--background-modifier-border);
+	background: var(--background-secondary);
+	font-family: var(--font-interface);
+	font-size: 11px;
+	line-height: 1.3;
+	color: var(--text-muted);
+}
+
+.mm-html-embed-badge {
+	padding: 1px 5px;
+	border-radius: 3px;
+	font-size: 9px;
+	font-weight: 700;
+	letter-spacing: 0.04em;
+	color: var(--text-on-accent);
+	background: var(--interactive-accent);
+}
+
+.mm-html-embed-name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.mm-html-embed-frame-wrap {
+	position: relative;
+	width: 300px;
+	max-width: 100%;
+	height: 180px;
+	overflow: hidden;
+	background: #fff;
+}
+
+/* The page is laid out at 900x562 and scaled to the 300x180 card (300 / 900 = 1/3). */
+.mm-content iframe.mm-html-embed-frame {
+	width: 900px;
+	max-width: none;
+	height: 562px;
+	max-height: none;
+	border: 0;
+	transform: scale(0.333333);
+	transform-origin: top left;
+	pointer-events: none;
+}
+
 /* ─── Fold toggle ─── */
 
 .mm-toggle {
