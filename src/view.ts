@@ -293,6 +293,7 @@ export class MindmapView extends TextFileView {
 	async onClose() {
 		cancelAnimationFrame(this.camFrame);
 		cancelAnimationFrame(this.relayoutFrame);
+		cancelAnimationFrame(this.dragFrame);
 	}
 
 	onResize() {
