@@ -1,12 +1,17 @@
 import {
+	App,
 	Component,
+	FuzzySuggestModal,
 	HoverPopover,
 	Keymap,
 	MarkdownRenderer,
 	Menu,
+	Notice,
 	Platform,
+	TFile,
 	TextFileView,
 	WorkspaceLeaf,
+	parseLinktext,
 	setIcon,
 	setTooltip,
 } from 'obsidian';
@@ -88,6 +93,8 @@ interface DragState {
 	subtree?: Set<string>;
 	movers?: string[];
 	target: DropTarget | null;
+	/** Link of the `![[...]]` embed under the pointer when the press started, to open on double click. */
+	embedLink?: string | null;
 }
 
 interface PanState {
@@ -111,6 +118,34 @@ interface Camera {
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const r1 = (n: number) => Math.round(n * 10) / 10;
+
+class EmbedFileModal extends FuzzySuggestModal<TFile> {
+	constructor(
+		app: App,
+		private onChoose: (file: TFile) => void,
+		private onDismiss: () => void,
+	) {
+		super(app);
+		this.setPlaceholder('Choose a file to embed');
+	}
+
+	getItems(): TFile[] {
+		return this.app.vault.getFiles();
+	}
+
+	getItemText(file: TFile): string {
+		return file.path;
+	}
+
+	onChooseItem(file: TFile) {
+		this.onChoose(file);
+	}
+
+	onClose() {
+		this.onDismiss();
+		super.onClose();
+	}
+}
 
 interface InternalPlugins {
 	getPluginById?(id: string): { instance?: { openGlobalSearch?(query: string): void } } | null;
@@ -138,6 +173,8 @@ export class MindmapView extends TextFileView {
 	private marquee: { pointerId: number; start: Point; additive: boolean; base: Set<string>; el: HTMLElement; moved: boolean } | null = null;
 	private space: { used: boolean } | null = null;
 	private editing: EditState | null = null;
+	/** The embed picker is open: the editor loses focus to it, which must not commit the edit. */
+	private embedPickerOpen = false;
 	private undoStack: Snapshot[] = [];
 	private redoStack: Snapshot[] = [];
 
@@ -152,7 +189,7 @@ export class MindmapView extends TextFileView {
 	private pan: PanState | null = null;
 	private pinch: PinchState | null = null;
 	private pointers = new Map<number, Point>();
-	private lastTap = { id: '', time: 0 };
+	private lastTap: { id: string; time: number; embedLink?: string | null } = { id: '', time: 0 };
 	/** Keys typed while a new topic is being created, replayed into its editor. */
 	private editQueue: string | null = null;
 	private editQueueCommit = false;
@@ -504,7 +541,7 @@ export class MindmapView extends TextFileView {
 			// Menus and modals hand focus back asynchronously; only commit when focus
 			// really left the mindmap (clicks inside it commit in onPointerDown).
 			window.setTimeout(() => {
-				if (this.editing?.id !== id) return;
+				if (this.editing?.id !== id || this.embedPickerOpen) return;
 				const active = content.doc.activeElement;
 				if (active === content) return;
 				if (!active || active === content.doc.body || this.containerEl.contains(active)) {
@@ -544,11 +581,64 @@ export class MindmapView extends TextFileView {
 		const first = tmp.firstElementChild;
 		const source = tmp.childElementCount === 1 && first?.tagName === 'P' ? first : tmp;
 		while (source.firstChild) nv.content.appendChild(source.firstChild);
+		this.renderHtmlEmbedPreviews(nv, text, seq);
 		nv.content.toggleClass('is-empty', !text.trim());
 		nv.renderedText = text;
 		// Content finished after the last layout (or an embed loaded late): re-layout if the size changed.
 		const placed = this.layout.get(nv.el.dataset.id ?? '');
 		if (placed && (placed.w !== nv.el.offsetWidth || placed.h !== nv.el.offsetHeight)) this.scheduleRelayout();
+	}
+
+	/** The first `![[file.html]]` (or `![](file.html)`) in a topic, as a link relative to the vault. */
+	private findHtmlEmbedLink(text: string): string | null {
+		const wiki = /!\[\[([^\]\n]+)\]\]/g;
+		let m: RegExpExecArray | null;
+		while ((m = wiki.exec(text))) {
+			const link = m[1].split('|')[0].trim();
+			if (/\.html?$/i.test(parseLinktext(link).path)) return link;
+		}
+		return null;
+	}
+
+	/**
+	 * Obsidian does not render `![[file.html]]`. Show the page scaled down in a sandboxed
+	 * iframe, 900 px wide as a browser would lay it out, shrunk to the compact card size.
+	 */
+	private renderHtmlEmbedPreviews(nv: NodeView, text: string, seq: number) {
+		const link = this.findHtmlEmbedLink(text);
+		if (!link) return;
+		const { path } = parseLinktext(link);
+		const file = this.app.metadataCache?.getFirstLinkpathDest?.(path, this.file?.path ?? '');
+		if (!file || !/\.html?$/i.test(file.path)) return;
+
+		const card = createDiv({ cls: 'mm-html-embed' });
+		card.dataset.href = link;
+		const titleBar = card.createDiv({ cls: 'mm-html-embed-title' });
+		titleBar.createSpan({ cls: 'mm-html-embed-badge', text: 'HTML' });
+		titleBar.createSpan({ cls: 'mm-html-embed-name', text: file.basename });
+		const frameWrap = card.createDiv({ cls: 'mm-html-embed-frame-wrap' });
+		const iframe = frameWrap.createEl('iframe', {
+			cls: 'mm-html-embed-frame',
+			attr: { sandbox: 'allow-scripts', loading: 'lazy', tabindex: '-1' },
+		});
+
+		const placeholder = nv.content.querySelector('.internal-embed') as HTMLElement | null;
+		if (placeholder) {
+			placeholder.empty();
+			placeholder.addClass('mm-html-embed-host');
+			placeholder.appendChild(card);
+		} else {
+			nv.content.prepend(card);
+		}
+
+		void this.app.vault
+			.cachedRead(file)
+			.then((html: string) => {
+				if (seq !== nv.renderSeq || !iframe.isConnected) return;
+				iframe.srcdoc = html;
+				this.scheduleRelayout();
+			})
+			.catch((err: unknown) => console.error('[native-mindmap] Could not read HTML embed', err));
 	}
 
 	private updateToggle(nv: NodeView, v: Visible) {
@@ -1064,7 +1154,16 @@ export class MindmapView extends TextFileView {
 
 	private onEditorKeyDown(e: KeyboardEvent, id: string) {
 		if (this.editing?.id !== id || e.isComposing) return;
-		if (e.key === 'Enter') {
+		const mod = Platform.isMacOS ? e.metaKey : e.ctrlKey;
+		if (mod && e.shiftKey && e.key.toLowerCase() === 'e') {
+			e.preventDefault();
+			e.stopPropagation();
+			void this.openEmbedPicker();
+		} else if (mod && e.key === 'Enter') {
+			e.preventDefault();
+			e.stopPropagation();
+			if (!this.openEmbeddedFile(id)) this.commitEdit();
+		} else if (e.key === 'Enter') {
 			e.preventDefault();
 			e.stopPropagation();
 			if (!e.shiftKey) this.commitEdit();
@@ -1080,6 +1179,80 @@ export class MindmapView extends TextFileView {
 			e.stopPropagation();
 			this.cancelEdit();
 		}
+	}
+
+	/** Insert `![[path]]` for a vault file at the caret of the selected topic, opening its editor first. */
+	async openEmbedPicker() {
+		const id = this.editing?.id ?? this.selectedId;
+		if (!id) return;
+		if (!this.editing) await this.startEdit(id, 'end');
+		if (!this.editing || this.editing.id !== id) return;
+		const content = this.views.get(id)?.content;
+		if (!content) return;
+		const sel = content.win.getSelection();
+		const savedRange = sel?.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
+		this.embedPickerOpen = true;
+		new EmbedFileModal(
+			this.app,
+			(file) => {
+				this.embedPickerOpen = false;
+				content.focus({ preventScroll: true });
+				if (savedRange) {
+					const current = content.win.getSelection();
+					current?.removeAllRanges();
+					current?.addRange(savedRange);
+				}
+				content.doc.execCommand('insertText', false, `![[${file.path}]]`);
+				this.scheduleRelayout();
+			},
+			() => {
+				this.embedPickerOpen = false;
+				if (this.editing?.id === id) content.focus({ preventScroll: true });
+			},
+		).open();
+	}
+
+	/** Link of the first `![[...]]` embed in a topic, preferring the one under `target`. */
+	private getEmbeddedLink(id: string, target?: HTMLElement | null): string | null {
+		const nv = this.views.get(id);
+		const node = this.nodes.get(id);
+		if (!nv || !node) return null;
+		if (this.editing?.id !== id) {
+			let embed = target?.closest('.internal-embed') as HTMLElement | null;
+			if (embed && !nv.content.contains(embed)) embed = null;
+			// Embedded notes can embed others: the outermost one is what the topic holds.
+			while (embed?.parentElement?.closest('.internal-embed')) {
+				embed = embed.parentElement.closest('.internal-embed') as HTMLElement | null;
+			}
+			embed ??= nv.content.querySelector('.internal-embed') as HTMLElement | null;
+			const src = embed?.getAttribute('src') ?? embed?.getAttribute('data-href');
+			if (src) return src;
+		}
+		const text = this.editing?.id === id ? (nv.content.textContent ?? '') : node.text;
+		const wiki = /!\[\[([^\]\n]+)\]\]/.exec(text);
+		return wiki ? wiki[1].split('|')[0].trim() || null : null;
+	}
+
+	/** Open the file embedded in the selected topic; false when it holds none. */
+	openSelectedEmbeddedFile(): boolean {
+		const id = this.editing?.id ?? this.selectedId;
+		return id ? this.openEmbeddedFile(id) : false;
+	}
+
+	private openEmbeddedFile(id: string, link: string | null = this.getEmbeddedLink(id)): boolean {
+		if (!link) return false;
+		const sourcePath = this.file?.path ?? '';
+		const { path } = parseLinktext(link);
+		if (path && !this.app.metadataCache.getFirstLinkpathDest(path, sourcePath)) {
+			new Notice(`Embedded file not found: ${path}`);
+			return true;
+		}
+		if (this.editing) this.commitEdit();
+		void this.app.workspace.openLinkText(link, sourcePath, false).catch((err: unknown) => {
+			console.error('[native-mindmap] Could not open embedded file', err);
+			new Notice(`Could not open embedded file: ${path}`);
+		});
+		return true;
 	}
 
 	editRootOnOpen() {
@@ -1338,6 +1511,11 @@ export class MindmapView extends TextFileView {
 					for (const id of this.selection) this.toggleCollapse(id);
 				});
 			}
+			if (k === 'e' && e.shiftKey && sel) return run(() => this.openEmbedPicker());
+			if (key === 'Enter' && sel) {
+				if (this.openEmbeddedFile(sel.id)) return run(() => undefined);
+				return;
+			}
 			if (k === 'a') return run(() => this.setSelection(this.layout.keys(), this.selectedId ?? this.doc!.root.id));
 			return;
 		}
@@ -1449,7 +1627,7 @@ export class MindmapView extends TextFileView {
 			// Keep a multi-selection when grabbing one of its topics, so they move together.
 			if (this.selection.has(id) && this.selection.size > 1) this.anchorId = id;
 			else this.select(id, false);
-			this.drag = { id, pointerId: e.pointerId, start: pt, active: false, wasSelected, pointerType: e.pointerType, target: null };
+			this.drag = { id, pointerId: e.pointerId, start: pt, active: false, wasSelected, pointerType: e.pointerType, target: null, embedLink: this.getEmbeddedLink(id, target) };
 		} else if (panning) {
 			this.pan = { pointerId: e.pointerId, start: pt, cam: { ...this.cam }, moved: false };
 		} else {
@@ -1580,12 +1758,12 @@ export class MindmapView extends TextFileView {
 		// Tap / click on a topic.
 		if (this.selection.size > 1) this.select(d.id, false);
 		const now = Date.now();
-		if (this.lastTap.id === d.id && now - this.lastTap.time < 350) {
+		if (this.lastTap.id === d.id && this.lastTap.embedLink === d.embedLink && now - this.lastTap.time < 350) {
 			this.lastTap = { id: '', time: 0 };
-			void this.startEdit(d.id, 'select');
+			if (!d.embedLink || !this.openEmbeddedFile(d.id, d.embedLink)) void this.startEdit(d.id, 'select');
 			return;
 		}
-		this.lastTap = { id: d.id, time: now };
+		this.lastTap = { id: d.id, time: now, embedLink: d.embedLink };
 		if (d.pointerType !== 'mouse' && d.wasSelected) void this.startEdit(d.id, 'end');
 		else this.ensureVisible(d.id);
 	}
@@ -1738,6 +1916,7 @@ export class MindmapView extends TextFileView {
 				menu.addItem((i) => i.setTitle('Add sibling').setIcon('plus').onClick(() => this.addSibling(id)));
 			}
 			menu.addItem((i) => i.setTitle('Edit').setIcon('pencil').onClick(() => this.startEdit(id, 'select')));
+			menu.addItem((i) => i.setTitle('Embed file').setIcon('paperclip').onClick(() => this.openEmbedPicker()));
 			if (!isRoot && node.children.length) {
 				menu.addItem((i) =>
 					i
