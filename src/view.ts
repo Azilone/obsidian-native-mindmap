@@ -112,6 +112,39 @@ interface Camera {
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const r1 = (n: number) => Math.round(n * 10) / 10;
 
+const BR_TAG_RE = /<br\s*\/?>/gi;
+
+function toEditorText(markdown: string): string {
+	return markdown.replace(BR_TAG_RE, '\n');
+}
+
+function readEditorRawText(el: HTMLElement): string {
+	let raw = '';
+	const walk = (node: Node) => {
+		if (node.nodeType === Node.TEXT_NODE) {
+			raw += node.nodeValue ?? '';
+		} else if (node.nodeType === Node.ELEMENT_NODE) {
+			const tag = (node as HTMLElement).tagName;
+			if (tag === 'BR') {
+				raw += '\n';
+			} else {
+				const isBlock = tag === 'DIV' || tag === 'P';
+				if (isBlock && raw.length > 0 && !raw.endsWith('\n')) raw += '\n';
+				for (const child of Array.from(node.childNodes)) walk(child);
+			}
+		}
+	};
+	for (const child of Array.from(el.childNodes)) walk(child);
+	return raw;
+}
+
+function normalizeEditedText(raw: string): string {
+	const lines = raw.split(/\r?\n/).map((line) => line.replace(/[ \t]+/g, ' ').trim());
+	while (lines.length && lines[0] === '') lines.shift();
+	while (lines.length && lines[lines.length - 1] === '') lines.pop();
+	return lines.join('<br>');
+}
+
 interface InternalPlugins {
 	getPluginById?(id: string): { instance?: { openGlobalSearch?(query: string): void } } | null;
 }
@@ -995,7 +1028,7 @@ export class MindmapView extends TextFileView {
 		const c = nv.content;
 		c.empty();
 		c.removeClass('is-empty');
-		c.textContent = typeof mode === 'object' ? mode.replace : node.text;
+		c.textContent = typeof mode === 'object' ? mode.replace : toEditorText(node.text);
 		c.contentEditable = 'plaintext-only';
 		if (c.contentEditable !== 'plaintext-only') c.contentEditable = 'true';
 		c.focus({ preventScroll: true });
@@ -1026,7 +1059,7 @@ export class MindmapView extends TextFileView {
 		const nv = this.views.get(ed.id);
 		const node = this.nodes.get(ed.id);
 		if (!nv || !node) return false;
-		const text = (nv.content.textContent ?? '').replace(/\s+/g, ' ').trim();
+		const text = normalizeEditedText(readEditorRawText(nv.content));
 		this.endEditing(nv);
 		if (ed.isNew && !text) {
 			this.discardNew(node);
@@ -1062,12 +1095,34 @@ export class MindmapView extends TextFileView {
 		void this.render(true);
 	}
 
+	private insertEditorNewline(content: HTMLElement) {
+		if (!content.doc.execCommand('insertLineBreak') && !content.doc.execCommand('insertText', false, '\n')) {
+			const sel = content.win.getSelection();
+			if (sel && sel.rangeCount > 0) {
+				const range = sel.getRangeAt(0);
+				range.deleteContents();
+				const nl = content.doc.createTextNode('\n');
+				range.insertNode(nl);
+				range.setStartAfter(nl);
+				range.collapse(true);
+				sel.removeAllRanges();
+				sel.addRange(range);
+			}
+		}
+		this.scheduleRelayout();
+	}
+
 	private onEditorKeyDown(e: KeyboardEvent, id: string) {
 		if (this.editing?.id !== id || e.isComposing) return;
 		if (e.key === 'Enter') {
 			e.preventDefault();
 			e.stopPropagation();
-			if (!e.shiftKey) this.commitEdit();
+			if (e.shiftKey) {
+				const nv = this.views.get(id);
+				if (nv) this.insertEditorNewline(nv.content);
+			} else {
+				this.commitEdit();
+			}
 		} else if (e.key === 'Tab') {
 			e.preventDefault();
 			e.stopPropagation();

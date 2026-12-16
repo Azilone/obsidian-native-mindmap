@@ -173,6 +173,7 @@ export const MarkdownRenderer = {
 		p.innerHTML = md
 			.replace(/&/g, '&amp;')
 			.replace(/</g, '&lt;')
+			.replace(/&lt;br\s*\/?>/gi, '<br>')
 			.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
 			.replace(/\[\[(.+?)\]\]/g, '<a class="internal-link" data-href="$1">$1</a>');
 	},
