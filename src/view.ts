@@ -203,6 +203,7 @@ export class MindmapView extends TextFileView {
 
 	private reset() {
 		this.editing = null;
+		this.clearMarquee();
 		this.undoStack = [];
 		this.redoStack = [];
 		this.needsFit = true;
@@ -221,6 +222,7 @@ export class MindmapView extends TextFileView {
 		this.registerDomEvent(vp, 'pointermove', (e) => this.onPointerMove(e));
 		this.registerDomEvent(vp, 'pointerup', (e) => this.onPointerUp(e));
 		this.registerDomEvent(vp, 'pointercancel', (e) => this.onPointerUp(e));
+		this.registerDomEvent(vp, 'lostpointercapture', (e) => this.onPointerUp(e));
 		this.registerDomEvent(vp, 'wheel', (e) => this.onWheel(e), { passive: false });
 		this.registerDomEvent(this.containerEl, 'keydown', (e) => this.onKeyDown(e));
 		this.registerDomEvent(this.containerEl, 'keyup', (e) => {
@@ -976,6 +978,7 @@ export class MindmapView extends TextFileView {
 	}
 
 	async startEdit(id: string, mode: 'end' | 'select' | { replace: string }, newSnapshot?: Snapshot) {
+		this.clearMarquee();
 		if (this.editing && this.editing.id !== id) this.commitEdit();
 		await this.renderChain;
 		const node = this.nodes.get(id);
@@ -1416,12 +1419,28 @@ export class MindmapView extends TextFileView {
 		this.applyCam();
 	}
 
+	private clearMarquee() {
+		if (!this.marquee) return;
+		const { pointerId, el } = this.marquee;
+		el.remove();
+		this.marquee = null;
+		this.pointers.delete(pointerId);
+		if (this.viewportEl.hasPointerCapture(pointerId)) {
+			try {
+				this.viewportEl.releasePointerCapture(pointerId);
+			} catch {
+				// ignore if capture was already released
+			}
+		}
+	}
+
 	private onPointerDown(e: PointerEvent) {
 		const target = e.target as HTMLElement;
 		if (this.editing && target.closest('.is-editing')) return;
 		if (this.editing) this.commitEdit();
 		if (target.closest('.mm-toggle')) return;
 		if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
+		if (Platform.isMacOS && e.button === 0 && e.ctrlKey) return;
 		// Links stay clickable: only capture the pointer once a drag really starts.
 		const onLink = !!target.closest('a');
 
@@ -1452,10 +1471,14 @@ export class MindmapView extends TextFileView {
 			this.drag = { id, pointerId: e.pointerId, start: pt, active: false, wasSelected, pointerType: e.pointerType, target: null };
 		} else if (panning) {
 			this.pan = { pointerId: e.pointerId, start: pt, cam: { ...this.cam }, moved: false };
-		} else {
+		} else if (e.button === 0) {
+			this.clearMarquee();
 			const el = this.viewportEl.createDiv({ cls: 'mm-marquee' });
 			el.hide();
 			this.marquee = { pointerId: e.pointerId, start: pt, additive: e.shiftKey || e.metaKey, base: new Set(this.selection), el, moved: false };
+		} else {
+			this.pointers.delete(e.pointerId);
+			return;
 		}
 		if (!onLink || !this.drag) this.viewportEl.setPointerCapture(e.pointerId);
 	}
@@ -1495,6 +1518,10 @@ export class MindmapView extends TextFileView {
 
 		const m = this.marquee;
 		if (m?.pointerId === e.pointerId) {
+			if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+				this.clearMarquee();
+				return;
+			}
 			if (!m.moved && Math.hypot(pt.x - m.start.x, pt.y - m.start.y) < 4) return;
 			m.moved = true;
 			const x = Math.min(pt.x, m.start.x);
@@ -1573,11 +1600,15 @@ export class MindmapView extends TextFileView {
 		if (d?.pointerId !== e.pointerId) return;
 		this.drag = null;
 		if (d.active) {
-			if (e.type === 'pointercancel') d.target = null;
+			if (e.type !== 'pointerup') d.target = null;
 			this.finishDrag(d);
 			return;
 		}
 		// Tap / click on a topic.
+		if (e.type !== 'pointerup') {
+			this.lastTap = { id: '', time: 0 };
+			return;
+		}
 		if (this.selection.size > 1) this.select(d.id, false);
 		const now = Date.now();
 		if (this.lastTap.id === d.id && now - this.lastTap.time < 350) {
@@ -1726,6 +1757,7 @@ export class MindmapView extends TextFileView {
 		const target = e.target as HTMLElement;
 		if (this.editing && target.closest('.is-editing')) return;
 		e.preventDefault();
+		this.clearMarquee();
 		const id = (target.closest('.mm-node') as HTMLElement | null)?.dataset.id;
 		const node = id ? this.nodes.get(id) : undefined;
 		const menu = new Menu();
