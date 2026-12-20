@@ -13,6 +13,7 @@ export interface MindmapSettings {
 	wheelBehavior: 'pan' | 'zoom';
 	newFileFolder: string;
 	canvasMode: boolean;
+	linkPreviews: boolean;
 }
 
 export const DEFAULT_SETTINGS: MindmapSettings = {
@@ -26,6 +27,7 @@ export const DEFAULT_SETTINGS: MindmapSettings = {
 	wheelBehavior: 'pan',
 	newFileFolder: '',
 	canvasMode: true,
+	linkPreviews: true,
 };
 
 export class MindmapSettingTab extends PluginSettingTab {
@@ -96,6 +98,16 @@ export class MindmapSettingTab extends PluginSettingTab {
 				await save();
 			}),
 		);
+
+		new Setting(containerEl)
+			.setName('Link preview cards')
+			.setDesc('Show Open Graph thumbnail and title cards for web links.')
+			.addToggle((t) =>
+				t.setValue(s.linkPreviews).onChange(async (v) => {
+					s.linkPreviews = v;
+					await save();
+				}),
+			);
 
 		new Setting(containerEl)
 			.setName('Animations')
