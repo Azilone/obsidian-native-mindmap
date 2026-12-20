@@ -24,6 +24,7 @@ import {
 	serializeDoc,
 	toMarkdownList,
 } from './model';
+import { type LinkPreviewData, fetchLinkPreview, findPreviewUrlInText, getCachedLinkPreview } from './linkPreview';
 import { ShortcutsModal } from './shortcuts';
 
 export const VIEW_TYPE_MINDMAP = 'native-mindmap';
@@ -83,6 +84,7 @@ interface DragState {
 	active: boolean;
 	wasSelected: boolean;
 	pointerType: string;
+	linkUrl?: string | null;
 	ghost?: HTMLElement;
 	offset?: Point;
 	subtree?: Set<string>;
@@ -152,7 +154,8 @@ export class MindmapView extends TextFileView {
 	private pan: PanState | null = null;
 	private pinch: PinchState | null = null;
 	private pointers = new Map<number, Point>();
-	private lastTap = { id: '', time: 0 };
+	private lastTap: { id: string; time: number; linkUrl?: string | null } = { id: '', time: 0 };
+	private lastLinkPreviews: boolean;
 	/** Keys typed while a new topic is being created, replayed into its editor. */
 	private editQueue: string | null = null;
 	private editQueueCommit = false;
@@ -166,6 +169,7 @@ export class MindmapView extends TextFileView {
 	constructor(leaf: WorkspaceLeaf, plugin: MindmapPlugin) {
 		super(leaf);
 		this.plugin = plugin;
+		this.lastLinkPreviews = plugin.settings.linkPreviews;
 		this.buildDom();
 	}
 
@@ -311,6 +315,14 @@ export class MindmapView extends TextFileView {
 		this.contentEl.style.setProperty('--mm-dur', `${this.duration()}ms`);
 		this.contentEl.style.setProperty('--mm-max-width', `${s.maxNodeWidth}px`);
 		this.viewportEl.toggleClass('has-grid', s.showGrid);
+		if (this.lastLinkPreviews !== s.linkPreviews) {
+			this.lastLinkPreviews = s.linkPreviews;
+			for (const [id, nv] of this.views) {
+				if (this.editing?.id === id) continue;
+				nv.renderedText = null;
+				nv.pendingText = null;
+			}
+		}
 		this.applyCam();
 		this.invalidateAll();
 	}
@@ -463,7 +475,7 @@ export class MindmapView extends TextFileView {
 			el.style.setProperty('--mm-branch', this.branchColor(v));
 			this.updateToggle(nv, v);
 			if (this.editing?.id !== id && nv.renderedText !== v.node.text && nv.pendingText !== v.node.text) {
-				jobs.push(this.renderContent(nv, v.node.text));
+				jobs.push(this.renderContent(nv, id, v.node.text));
 			}
 		}
 		return { list, jobs };
@@ -525,13 +537,13 @@ export class MindmapView extends TextFileView {
 		return nv;
 	}
 
-	private async renderContent(nv: NodeView, text: string) {
+	private async renderContent(nv: NodeView, id: string, text: string) {
 		const seq = ++nv.renderSeq;
 		nv.pendingText = text;
 		const component = new Component();
 		const tmp = createDiv();
 		if (text.trim()) await MarkdownRenderer.render(this.app, text, tmp, this.file?.path ?? '', component);
-		if (seq !== nv.renderSeq || this.editing?.id === nv.el.dataset.id) {
+		if (seq !== nv.renderSeq || this.editing?.id === id) {
 			component.unload();
 			return;
 		}
@@ -546,9 +558,78 @@ export class MindmapView extends TextFileView {
 		while (source.firstChild) nv.content.appendChild(source.firstChild);
 		nv.content.toggleClass('is-empty', !text.trim());
 		nv.renderedText = text;
+		this.renderLinkPreview(nv, id, text, seq);
 		// Content finished after the last layout (or an embed loaded late): re-layout if the size changed.
-		const placed = this.layout.get(nv.el.dataset.id ?? '');
+		const placed = this.layout.get(id);
 		if (placed && (placed.w !== nv.el.offsetWidth || placed.h !== nv.el.offsetHeight)) this.scheduleRelayout();
+	}
+
+	private renderLinkPreview(nv: NodeView, id: string, text: string, seq: number) {
+		if (!this.plugin.settings.linkPreviews) return;
+		const url = findPreviewUrlInText(text);
+		if (!url) return;
+
+		const cached = getCachedLinkPreview(url);
+		if (cached) {
+			this.mountLinkPreviewCard(nv, cached);
+			return;
+		}
+		void fetchLinkPreview(url).then((data) => {
+			if (nv.renderSeq !== seq || !nv.el.isConnected || this.editing?.id === id) return;
+			this.mountLinkPreviewCard(nv, data);
+			this.scheduleRelayout();
+		});
+	}
+
+	private mountLinkPreviewCard(nv: NodeView, data: LinkPreviewData) {
+		nv.content.querySelectorAll('.mm-og-card').forEach((el) => el.remove());
+
+		const card = createDiv({ cls: 'mm-og-card' });
+		card.dataset.linkUrl = data.url;
+
+		if (data.image) {
+			const thumbWrap = card.createDiv({ cls: 'mm-og-thumb-wrap' });
+			const thumbImg = thumbWrap.createEl('img', {
+				cls: 'mm-og-thumb',
+				attr: {
+					src: data.image,
+					alt: '',
+					loading: 'lazy',
+					draggable: 'false',
+				},
+			});
+			thumbImg.addEventListener('load', () => this.scheduleRelayout());
+			thumbImg.addEventListener('error', () => {
+				thumbWrap.remove();
+				this.scheduleRelayout();
+			});
+		}
+
+		const meta = card.createDiv({ cls: 'mm-og-meta' });
+		const siteEl = meta.createDiv({ cls: 'mm-og-site' });
+		if (data.favicon) {
+			const faviconImg = siteEl.createEl('img', {
+				cls: 'mm-og-favicon',
+				attr: {
+					src: data.favicon,
+					alt: '',
+					loading: 'lazy',
+					draggable: 'false',
+				},
+			});
+			faviconImg.addEventListener('error', () => faviconImg.remove());
+		}
+		siteEl.createSpan({ cls: 'mm-og-domain', text: data.siteName || data.domain });
+
+		const titleText = data.title || data.domain;
+		if (titleText) {
+			meta.createDiv({ cls: 'mm-og-title', text: titleText });
+		}
+		if (data.description) {
+			meta.createDiv({ cls: 'mm-og-desc', text: data.description });
+		}
+
+		nv.content.prepend(card);
 	}
 
 	private updateToggle(nv: NodeView, v: Visible) {
@@ -1449,7 +1530,8 @@ export class MindmapView extends TextFileView {
 			// Keep a multi-selection when grabbing one of its topics, so they move together.
 			if (this.selection.has(id) && this.selection.size > 1) this.anchorId = id;
 			else this.select(id, false);
-			this.drag = { id, pointerId: e.pointerId, start: pt, active: false, wasSelected, pointerType: e.pointerType, target: null };
+			const linkUrl = this.getCardLinkUrl(id, target);
+			this.drag = { id, pointerId: e.pointerId, start: pt, active: false, wasSelected, pointerType: e.pointerType, linkUrl, target: null };
 		} else if (panning) {
 			this.pan = { pointerId: e.pointerId, start: pt, cam: { ...this.cam }, moved: false };
 		} else {
@@ -1578,16 +1660,29 @@ export class MindmapView extends TextFileView {
 			return;
 		}
 		// Tap / click on a topic.
-		if (this.selection.size > 1) this.select(d.id, false);
-		const now = Date.now();
-		if (this.lastTap.id === d.id && now - this.lastTap.time < 350) {
+		if (e.type !== 'pointerup') {
 			this.lastTap = { id: '', time: 0 };
-			void this.startEdit(d.id, 'select');
 			return;
 		}
-		this.lastTap = { id: d.id, time: now };
+		if (this.selection.size > 1) this.select(d.id, false);
+		const now = Date.now();
+		if (this.lastTap.id === d.id && this.lastTap.linkUrl === d.linkUrl && now - this.lastTap.time < 350) {
+			this.lastTap = { id: '', time: 0 };
+			if (d.linkUrl) window.open(d.linkUrl, '_blank', 'noopener,noreferrer');
+			else void this.startEdit(d.id, 'select');
+			return;
+		}
+		this.lastTap = { id: d.id, time: now, linkUrl: d.linkUrl };
 		if (d.pointerType !== 'mouse' && d.wasSelected) void this.startEdit(d.id, 'end');
 		else this.ensureVisible(d.id);
+	}
+
+	private getCardLinkUrl(id: string, target: HTMLElement | null): string | null {
+		if (this.editing?.id === id) return null;
+		const nv = this.views.get(id);
+		if (!nv) return null;
+		const card = target?.closest('.mm-og-card') as HTMLElement | null;
+		return card && nv.content.contains(card) && card.dataset.linkUrl ? card.dataset.linkUrl : null;
 	}
 
 	private beginDrag(d: DragState): boolean {
@@ -1738,6 +1833,15 @@ export class MindmapView extends TextFileView {
 				menu.addItem((i) => i.setTitle('Add sibling').setIcon('plus').onClick(() => this.addSibling(id)));
 			}
 			menu.addItem((i) => i.setTitle('Edit').setIcon('pencil').onClick(() => this.startEdit(id, 'select')));
+			const linkUrl = this.plugin.settings.linkPreviews ? findPreviewUrlInText(node.text) : null;
+			if (linkUrl) {
+				menu.addItem((i) =>
+					i
+						.setTitle('Open link')
+						.setIcon('external-link')
+						.onClick(() => window.open(linkUrl, '_blank', 'noopener,noreferrer')),
+				);
+			}
 			if (!isRoot && node.children.length) {
 				menu.addItem((i) =>
 					i

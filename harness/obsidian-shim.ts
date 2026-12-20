@@ -257,6 +257,13 @@ export function normalizePath(p: string) {
 	return p;
 }
 
+export async function requestUrl(req: string | { url: string; method?: string; headers?: Record<string, string>; throw?: boolean }) {
+	const mock = (window as any).__mockRequestUrl;
+	if (typeof mock === 'function') return await mock(req);
+	const url = typeof req === 'string' ? req : req.url;
+	return { status: 0, headers: {}, text: '', arrayBuffer: new ArrayBuffer(0), json: null, url };
+}
+
 P.setCssStyles = function (styles: Record<string, string>) {
 	Object.assign(this.style, styles);
 };
